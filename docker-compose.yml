@@ -1,0 +1,79 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: takt
+      POSTGRES_PASSWORD: takt
+      POSTGRES_DB: takt
+    ports:
+      - "5432:5432"
+    volumes:
+      - takt_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U takt -d takt"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # Optional multi-node SSE log fan-out broker. Start with: docker compose --profile redis up -d
+  redis:
+    image: redis:7-alpine
+    profiles: ["redis"]
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  takt:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      TAKT_HTTP_ADDR: ":8090"
+      TAKT_GRPC_ADDR: ":9090"
+      TAKT_DATABASE_URL: "postgres://takt:takt@postgres:5432/takt?sslmode=disable"
+      TAKT_ENABLE_SHELL: "${TAKT_ENABLE_SHELL:-false}"
+      TAKT_HTTP_ALLOW_PRIVATE: "${TAKT_HTTP_ALLOW_PRIVATE:-false}"
+      TAKT_WORKER_CONCURRENCY: "${TAKT_WORKER_CONCURRENCY:-4}"
+      TAKT_SECRET_KEY: "${TAKT_SECRET_KEY:-}"
+      TAKT_AUTH_TOKEN: "${TAKT_AUTH_TOKEN:-}"
+      TAKT_ADMIN_PASSWORD: "${TAKT_ADMIN_PASSWORD:-}"
+      TAKT_AGENT_TOKEN: "${TAKT_AGENT_TOKEN:-}"
+      TAKT_METRICS_ENABLED: "${TAKT_METRICS_ENABLED:-true}"
+      TAKT_ENABLE_PPROF: "${TAKT_ENABLE_PPROF:-false}"
+      TAKT_ALERT_RATE_WINDOW: "${TAKT_ALERT_RATE_WINDOW:-5m}"
+      TAKT_ALERT_RATE_MAX: "${TAKT_ALERT_RATE_MAX:-3}"
+      TAKT_REDIS_ADDR: "${TAKT_REDIS_ADDR:-}"
+      TAKT_REDIS_PASSWORD: "${TAKT_REDIS_PASSWORD:-}"
+    ports:
+      - "8090:8090"
+      - "9090:9090"
+    restart: unless-stopped
+
+  # Optional remote gRPC worker agent. Start with: docker compose --profile agent up -d
+  takt-agent:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    profiles: ["agent"]
+    command: ["agent"]
+    depends_on:
+      - takt
+    environment:
+      TAKT_SERVER_ADDR: "takt:9090"
+      TAKT_AGENT_ID: "${TAKT_AGENT_ID:-edge-docker-1}"
+      TAKT_AGENT_LABELS: "${TAKT_AGENT_LABELS:-env=edge,region=local}"
+      TAKT_AGENT_TOKEN: "${TAKT_AGENT_TOKEN:-}"
+      TAKT_AGENT_CONCURRENCY: "${TAKT_AGENT_CONCURRENCY:-4}"
+      TAKT_ENABLE_SHELL: "${TAKT_ENABLE_SHELL:-false}"
+      TAKT_HTTP_ALLOW_PRIVATE: "${TAKT_HTTP_ALLOW_PRIVATE:-false}"
+    restart: unless-stopped
+
+volumes:
+  takt_pgdata:

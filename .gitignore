@@ -1,0 +1,21 @@
+# Binaries & build outputs
+takt
+takt.exe
+*.exe
+*.out
+coverage.out
+
+# Local secrets & environment
+.env
+
+# Frontend dependencies & build cache (keep web/dist/.gitkeep so go:embed always compiles)
+web/node_modules/
+web/dist/*
+!web/dist/.gitkeep
+*.tsbuildinfo
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

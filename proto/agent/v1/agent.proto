@@ -1,0 +1,87 @@
+syntax = "proto3";
+
+package takt.agent.v1;
+
+option go_package = "github.com/MiraiNoShiori/takt/proto/agent/v1;agentv1";
+
+// AgentService maintains a bidirectional streaming control plane between
+// the Takt server and remote worker agents.
+service AgentService {
+  rpc Connect(stream AgentMessage) returns (stream ServerMessage);
+}
+
+message AgentMessage {
+  oneof payload {
+    RegisterRequest register = 1;
+    Heartbeat heartbeat = 2;
+    LogChunk log_chunk = 3;
+    RunResult run_result = 4;
+  }
+}
+
+message ServerMessage {
+  oneof payload {
+    RegisterAck register_ack = 1;
+    AssignRun assign_run = 2;
+    CancelRun cancel_run = 3;
+    Ping ping = 4;
+  }
+}
+
+message RegisterRequest {
+  string agent_id = 1;
+  string hostname = 2;
+  string version = 3;
+  map<string, string> labels = 4;
+  int32 concurrency = 5;
+  bool shell_enabled = 6;
+}
+
+message RegisterAck {
+  bool accepted = 1;
+  string message = 2;
+  int32 heartbeat_interval_seconds = 3;
+  string server_instance_id = 4;
+}
+
+message Heartbeat {
+  string agent_id = 1;
+  int32 active_runs = 2;
+  int64 timestamp_unix_ms = 3;
+}
+
+message AssignRun {
+  string run_id = 1;
+  string job_id = 2;
+  string job_name = 3;
+  string kind = 4;
+  bytes spec_json = 5;
+  int32 timeout_seconds = 6;
+  int32 attempt = 7;
+  string trace_parent = 8;
+}
+
+message CancelRun {
+  string run_id = 1;
+  string reason = 2;
+}
+
+message Ping {
+  int64 timestamp_unix_ms = 1;
+}
+
+message LogChunk {
+  string run_id = 1;
+  string stream = 2;
+  string content = 3;
+  int64 timestamp_unix_ms = 4;
+}
+
+message RunResult {
+  string run_id = 1;
+  string status = 2;
+  bool has_exit_code = 3;
+  int32 exit_code = 4;
+  string error_message = 5;
+  int64 finished_at_unix_ms = 6;
+}

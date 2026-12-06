@@ -1,0 +1,129 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing Git tag to build and publish (e.g. v0.3.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & Publish Release Assets
+    runs-on: ubuntu-latest
+    steps:
+      - name: Resolve tag
+        id: meta
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          VERSION="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Build embedded web console
+        working-directory: web
+        run: |
+          npm install --no-audit --no-fund
+          npm run build
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Cross-compile release binaries
+        shell: bash
+        env:
+          CGO_ENABLED: "0"
+          VERSION: ${{ steps.meta.outputs.version }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+
+          targets=(
+            "linux amd64"
+            "linux arm64"
+            "darwin amd64"
+            "darwin arm64"
+            "windows amd64"
+          )
+
+          for target in "${targets[@]}"; do
+            read -r GOOS GOARCH <<< "$target"
+            EXT=""
+            if [ "$GOOS" = "windows" ]; then
+              EXT=".exe"
+            fi
+
+            STAGE="dist/takt_${TAG}_${GOOS}_${GOARCH}"
+            mkdir -p "$STAGE"
+
+            echo "Building ${GOOS}/${GOARCH} (${VERSION})..."
+            GOOS="$GOOS" GOARCH="$GOARCH" go build \
+              -trimpath \
+              -ldflags="-s -w -X main.version=${VERSION}" \
+              -o "${STAGE}/takt${EXT}" \
+              ./cmd/takt
+
+            cp README.md LICENSE .env.example "$STAGE/"
+            if [ -f README.zh-CN.md ]; then
+              cp README.zh-CN.md "$STAGE/"
+            fi
+
+            if [ "$GOOS" = "windows" ]; then
+              (cd dist && zip -qr "takt_${TAG}_${GOOS}_${GOARCH}.zip" "takt_${TAG}_${GOOS}_${GOARCH}")
+            else
+              tar -C dist -czf "dist/takt_${TAG}_${GOOS}_${GOARCH}.tar.gz" "takt_${TAG}_${GOOS}_${GOARCH}"
+            fi
+
+            rm -rf "$STAGE"
+          done
+
+          (cd dist && sha256sum takt_${TAG}_*.tar.gz takt_${TAG}_*.zip > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          NOTES_ARGS=(--generate-notes)
+          if [ -f "docs/release-notes-${TAG}.md" ]; then
+            NOTES_ARGS=(--notes-file "docs/release-notes-${TAG}.md")
+          fi
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/takt_${TAG}_*.tar.gz dist/takt_${TAG}_*.zip dist/SHA256SUMS.txt --clobber
+            if [ -f "docs/release-notes-${TAG}.md" ]; then
+              gh release edit "$TAG" --title "Takt ${TAG}" --notes-file "docs/release-notes-${TAG}.md"
+            fi
+          else
+            gh release create "$TAG" \
+              dist/takt_${TAG}_*.tar.gz \
+              dist/takt_${TAG}_*.zip \
+              dist/SHA256SUMS.txt \
+              --title "Takt ${TAG}" \
+              "${NOTES_ARGS[@]}"
+          fi

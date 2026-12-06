@@ -21,8 +21,10 @@ web-install:
 web-build:
 	cd web && npm run build
 
+VERSION ?= 0.3.0
+
 build: web-build
-	go build -trimpath -o ../bin/takt ./cmd/takt
+	go build -trimpath -ldflags="-s -w -X main.version=$(VERSION)" -o ../bin/takt ./cmd/takt
 
 verify:
 	sh scripts/verify.sh

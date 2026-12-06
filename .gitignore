@@ -1,6 +1,7 @@
-# Binaries & build outputs
-takt
-takt.exe
+# Binaries & build outputs (anchor to repo root so cmd/takt/ is never ignored)
+/takt
+/takt.exe
+/dist/
 *.exe
 *.out
 coverage.out

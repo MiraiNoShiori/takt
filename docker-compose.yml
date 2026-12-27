@@ -56,7 +56,7 @@ services:
       - "9090:9090"
     restart: unless-stopped
 
-  # Optional remote gRPC worker agent. Start with: docker compose --profile agent up -d
+  # Optional remote TKT1 framed TCP worker agent. Start with: docker compose --profile agent up -d
   takt-agent:
     build:
       context: .

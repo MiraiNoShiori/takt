@@ -2,6 +2,20 @@
 
 记录架构取舍与踩坑笔记，方便后续迭代与技术复盘。
 
+## 2026-12-28 — M4 轻量化架构升级：TKT1 协议、嵌入式 WALStore 与 DAG 编排
+
+### 1. 去重型依赖：自研 `TKT1` 分帧 TCP 协议与标准库路由
+- **替换 gRPC / Protobuf (`internal/transport`)**：原有远端 Agent 仅使用单一双向 JSON 帧流，却拉入了 `grpc`、`protobuf`、`genproto` 与 `x/net`，占去数 MB 编译体积。M4 以标准库 `net` + `bufio` + `sync.Pool` 实现定长头分帧协议 `TKT1`（4B 魔数 + 1B 帧类型 + 1B 标志 + 4B 负载长度，上限 `4 MiB` 防 OOM，握手 `8s` 读超时，`subtle.ConstantTimeCompare` 校验 `TAKT_AGENT_TOKEN`），完整保留标签路由、实时日志脱敏、`CancelRun` 与断线秒级 Failover。
+- **替换 `go-chi/chi/v5` (`internal/api`)**：迁移至 Go 标准库 `http.ServeMux`（`r.PathValue`），自研响应包装中间件显式实现 `Unwrap() http.ResponseWriter` 与 `Flush()`，确保 SSE `/api/v1/runs/{id}/logs/stream` 实时刷盘不受影响；同时在静态资源回退前拦截未匹配 `/api/*` 与已禁用的 `/debug/pprof/*`。
+
+### 2. 零外部依赖崩溃安全 `WALStore` (`internal/repository/wal.go`)
+- 为让用户无需 Docker / PostgreSQL 即可 `takt server --local` 单机开箱即用，在保留 `PostgresStore`（`jackc/pgx/v5`）的同时实现嵌入式 `WALStore`（支持 `local://`、`file://`、`memory://`）。
+- **Windows 文件锁踩坑**：Windows 下无法对仍处于打开状态的 WAL 文件执行原子重命名覆盖。`Compact()` 严格在写锁保护下执行“刷盘并关闭 WAL -> 写临时快照并 `Sync()` -> `os.Rename` 原子替换 -> 截断并重开 WAL”，并扩展回放缓冲至 `8 MiB` 且自动容忍崩溃残留截断尾行。
+
+### 3. 工作流 DAG 编排与前端轻量化
+- `service.ValidateDAG` 在创建与更新时通过 DFS 阻止环路、自依赖与悬空父任务；`runner.TriggerDownstream` 仅在父任务进入最终终态（`succeeded`，或重试耗尽后的 `failed`/`timed_out`）时按 `on_success` / `on_failure` / `always` 触发下游并唤醒本地与远端执行器。
+- `web/embed.go` 初始化阶段预压缩静态资源并区分 `-gzip`/`-raw` 强 `ETag`（支持 `304`）；`App.tsx` 将重型模态框与面板改为 `React.lazy` 懒加载，首屏入口 JS 从 `268.35 kB` 降至 `18.14 kB`（`-93.2%`），单二进制体积从 `19.64 MB` 降至 `14.04 MB`（`-28.49%`）。
+
 ## 2026-12-06 — M3 分布式 gRPC Agent、可观测性与高并发调度调优
 
 ### 1. 远端 Agent 架构：控制面收口 + PostgreSQL JSONB 原子路由

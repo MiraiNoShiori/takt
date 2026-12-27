@@ -11,9 +11,10 @@ WORKDIR /app
 COPY go.mod go.sum ./
 RUN go mod download
 
+ARG VERSION=0.4.0
 COPY . .
 COPY --from=web-builder /web/dist ./web/dist
-RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/takt ./cmd/takt
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o /out/takt ./cmd/takt
 
 FROM alpine:3.21
 RUN apk add --no-cache ca-certificates tzdata

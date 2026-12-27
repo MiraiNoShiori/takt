@@ -6,8 +6,12 @@
 *.out
 coverage.out
 
-# Local secrets & environment
+# Local secrets, environment & standalone WAL data
 .env
+/data/
+*.wal
+*.wal.snap
+*.wal.tmp
 
 # Frontend dependencies & build cache (keep web/dist/.gitkeep so go:embed always compiles)
 web/node_modules/

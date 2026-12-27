@@ -53,19 +53,38 @@ type AgentStore interface {
 	ListAgents(ctx context.Context) ([]model.Agent, error)
 }
 
+// DAGStore is optionally implemented by Store to query downstream dependent jobs directly.
+type DAGStore interface {
+	ListDownstreamJobs(ctx context.Context, upstreamJobID uuid.UUID) ([]model.Job, error)
+}
+
+type JobDAG struct {
+	Job        model.Job   `json:"job"`
+	Upstream   []model.Job `json:"upstream"`
+	Downstream []model.Job `json:"downstream"`
+}
+
+type JobFilter struct {
+	Query   string
+	Kind    string
+	Enabled *bool
+}
+
 type CreateJobInput struct {
-	Name            string              `json:"name"`
-	Kind            model.JobKind       `json:"kind"`
-	Schedule        string              `json:"schedule"`
-	Timezone        string              `json:"timezone"`
-	OverlapPolicy   model.OverlapPolicy `json:"overlap_policy"`
-	TimeoutSeconds  int                 `json:"timeout_seconds"`
-	MaxRetries      int                 `json:"max_retries"`
-	Spec            json.RawMessage     `json:"spec"`
-	Enabled         *bool               `json:"enabled"`
-	AlertChannelIDs []uuid.UUID         `json:"alert_channel_ids"`
-	AlertOnRecovery *bool               `json:"alert_on_recovery"`
-	TargetLabels    map[string]string   `json:"target_labels"`
+	Name             string                 `json:"name"`
+	Kind             model.JobKind          `json:"kind"`
+	Schedule         string                 `json:"schedule"`
+	Timezone         string                 `json:"timezone"`
+	OverlapPolicy    model.OverlapPolicy    `json:"overlap_policy"`
+	TimeoutSeconds   int                    `json:"timeout_seconds"`
+	MaxRetries       int                    `json:"max_retries"`
+	Spec             json.RawMessage        `json:"spec"`
+	Enabled          *bool                  `json:"enabled"`
+	AlertChannelIDs  []uuid.UUID            `json:"alert_channel_ids"`
+	AlertOnRecovery  *bool                  `json:"alert_on_recovery"`
+	TargetLabels     map[string]string      `json:"target_labels"`
+	DependsOn        []uuid.UUID            `json:"depends_on"`
+	TriggerCondition model.TriggerCondition `json:"trigger_condition"`
 }
 
 type UpsertSecretInput struct {
@@ -283,20 +302,43 @@ func (s *Service) validateAndBuildJob(id uuid.UUID, in CreateJobInput) (model.Jo
 		targetLabels[k] = v
 	}
 
+	trigCond := in.TriggerCondition
+	if trigCond == "" {
+		trigCond = model.TriggerConditionOnSuccess
+	}
+	if !trigCond.Valid() {
+		return model.Job{}, fmt.Errorf("invalid trigger_condition %q (must be on_success, on_failure, or always)", trigCond)
+	}
+
+	seenDeps := make(map[uuid.UUID]struct{}, len(in.DependsOn))
+	dependsOn := make([]uuid.UUID, 0, len(in.DependsOn))
+	for _, dep := range in.DependsOn {
+		if dep == uuid.Nil {
+			return model.Job{}, fmt.Errorf("depends_on must not contain nil uuid")
+		}
+		if _, dup := seenDeps[dep]; dup {
+			continue
+		}
+		seenDeps[dep] = struct{}{}
+		dependsOn = append(dependsOn, dep)
+	}
+
 	job := model.Job{
-		ID:              id,
-		Name:            name,
-		Kind:            in.Kind,
-		Schedule:        strings.TrimSpace(in.Schedule),
-		Timezone:        tz,
-		OverlapPolicy:   overlap,
-		TimeoutSeconds:  timeout,
-		MaxRetries:      in.MaxRetries,
-		Spec:            in.Spec,
-		Enabled:         enabled,
-		AlertChannelIDs: alertIDs,
-		AlertOnRecovery: alertOnRecovery,
-		TargetLabels:    targetLabels,
+		ID:               id,
+		Name:             name,
+		Kind:             in.Kind,
+		Schedule:         strings.TrimSpace(in.Schedule),
+		Timezone:         tz,
+		OverlapPolicy:    overlap,
+		TimeoutSeconds:   timeout,
+		MaxRetries:       in.MaxRetries,
+		Spec:             in.Spec,
+		Enabled:          enabled,
+		AlertChannelIDs:  alertIDs,
+		AlertOnRecovery:  alertOnRecovery,
+		TargetLabels:     targetLabels,
+		DependsOn:        dependsOn,
+		TriggerCondition: trigCond,
 	}
 	if err := s.validateJobSpec(job); err != nil {
 		return model.Job{}, err
@@ -309,9 +351,72 @@ func (s *Service) validateAndBuildJob(id uuid.UUID, in CreateJobInput) (model.Jo
 	return job, nil
 }
 
+// ValidateDAG verifies that all dependsOn IDs exist, there is no self-dependency, and adding edges introduces no cycles.
+func (s *Service) ValidateDAG(ctx context.Context, jobID uuid.UUID, dependsOn []uuid.UUID) error {
+	if len(dependsOn) == 0 {
+		return nil
+	}
+	for _, dep := range dependsOn {
+		if dep == uuid.Nil {
+			return fmt.Errorf("depends_on must not contain nil uuid")
+		}
+		if dep == jobID {
+			return fmt.Errorf("job %s cannot depend on itself", jobID)
+		}
+	}
+
+	all, err := s.store.ListJobs(ctx)
+	if err != nil {
+		return fmt.Errorf("load jobs for dag validation: %w", err)
+	}
+	adj := make(map[uuid.UUID][]uuid.UUID, len(all)+1)
+	for _, j := range all {
+		adj[j.ID] = j.DependsOn
+	}
+	for _, dep := range dependsOn {
+		if _, ok := adj[dep]; !ok {
+			return fmt.Errorf("depends_on references non-existent job %s", dep)
+		}
+	}
+	adj[jobID] = dependsOn
+
+	// DFS cycle detection starting from jobID along depends_on edges.
+	const (
+		unvisited = 0
+		visiting  = 1
+		visited   = 2
+	)
+	state := make(map[uuid.UUID]int, len(adj))
+	var hasCycle func(node uuid.UUID) bool
+	hasCycle = func(node uuid.UUID) bool {
+		switch state[node] {
+		case visiting:
+			return true
+		case visited:
+			return false
+		}
+		state[node] = visiting
+		for _, next := range adj[node] {
+			if hasCycle(next) {
+				return true
+			}
+		}
+		state[node] = visited
+		return false
+	}
+
+	if hasCycle(jobID) {
+		return fmt.Errorf("dependency cycle detected for job %s", jobID)
+	}
+	return nil
+}
+
 func (s *Service) CreateJob(ctx context.Context, in CreateJobInput) (model.Job, error) {
 	job, err := s.validateAndBuildJob(uuid.New(), in)
 	if err != nil {
+		return model.Job{}, err
+	}
+	if err := s.ValidateDAG(ctx, job.ID, job.DependsOn); err != nil {
 		return model.Job{}, err
 	}
 	return s.store.CreateJob(ctx, job)
@@ -325,11 +430,90 @@ func (s *Service) UpdateJob(ctx context.Context, id uuid.UUID, in CreateJobInput
 	if err != nil {
 		return model.Job{}, err
 	}
+	if err := s.ValidateDAG(ctx, job.ID, job.DependsOn); err != nil {
+		return model.Job{}, err
+	}
 	return s.store.UpdateJob(ctx, job)
 }
 
 func (s *Service) GetJob(ctx context.Context, id uuid.UUID) (model.Job, error) {
 	return s.store.GetJob(ctx, id)
+}
+
+func (s *Service) GetJobDAG(ctx context.Context, id uuid.UUID) (JobDAG, error) {
+	job, err := s.store.GetJob(ctx, id)
+	if err != nil {
+		return JobDAG{}, err
+	}
+	all, err := s.store.ListJobs(ctx)
+	if err != nil {
+		return JobDAG{}, err
+	}
+	byID := make(map[uuid.UUID]model.Job, len(all))
+	for _, j := range all {
+		byID[j.ID] = j
+	}
+	upstream := make([]model.Job, 0, len(job.DependsOn))
+	for _, depID := range job.DependsOn {
+		if u, ok := byID[depID]; ok {
+			upstream = append(upstream, u)
+		}
+	}
+
+	var downstream []model.Job
+	if dagStore, ok := s.store.(DAGStore); ok {
+		downstream, err = dagStore.ListDownstreamJobs(ctx, id)
+		if err != nil {
+			return JobDAG{}, err
+		}
+	} else {
+		for _, j := range all {
+			for _, depID := range j.DependsOn {
+				if depID == id {
+					downstream = append(downstream, j)
+					break
+				}
+			}
+		}
+	}
+	if downstream == nil {
+		downstream = []model.Job{}
+	}
+	return JobDAG{
+		Job:        job,
+		Upstream:   upstream,
+		Downstream: downstream,
+	}, nil
+}
+
+func (s *Service) ListJobsFiltered(ctx context.Context, f JobFilter) ([]model.Job, error) {
+	jobs, err := s.store.ListJobs(ctx)
+	if err != nil {
+		return nil, err
+	}
+	q := strings.ToLower(strings.TrimSpace(f.Query))
+	kind := strings.TrimSpace(f.Kind)
+	if q == "" && kind == "" && f.Enabled == nil {
+		return jobs, nil
+	}
+	out := make([]model.Job, 0, len(jobs))
+	for _, j := range jobs {
+		if kind != "" && string(j.Kind) != kind {
+			continue
+		}
+		if f.Enabled != nil && j.Enabled != *f.Enabled {
+			continue
+		}
+		if q != "" {
+			if !strings.Contains(strings.ToLower(j.Name), q) &&
+				!strings.Contains(strings.ToLower(j.Schedule), q) &&
+				!strings.Contains(strings.ToLower(string(j.Kind)), q) {
+				continue
+			}
+		}
+		out = append(out, j)
+	}
+	return out, nil
 }
 
 func (s *Service) ListJobs(ctx context.Context) ([]model.Job, error) {

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"sort"
 	"strings"
 	"sync"
@@ -18,15 +19,11 @@ import (
 	"github.com/MiraiNoShiori/takt/internal/logbus"
 	"github.com/MiraiNoShiori/takt/internal/model"
 	"github.com/MiraiNoShiori/takt/internal/notify"
+	"github.com/MiraiNoShiori/takt/internal/runner"
 	"github.com/MiraiNoShiori/takt/internal/security"
 	"github.com/MiraiNoShiori/takt/internal/telemetry"
-	agentv1 "github.com/MiraiNoShiori/takt/proto/agent/v1"
+	"github.com/MiraiNoShiori/takt/internal/transport"
 	"github.com/google/uuid"
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/keepalive"
-	"google.golang.org/grpc/metadata"
-	"google.golang.org/grpc/status"
 )
 
 // Store defines the persistence operations required by the remote Agent Hub.
@@ -61,10 +58,12 @@ type HubOptions struct {
 	PollInterval      time.Duration
 	LeaseDuration     time.Duration
 	HeartbeatInterval time.Duration
+	HandshakeTimeout  time.Duration
 	Logger            *slog.Logger
 	CryptoBox         *security.CryptoBox
 	Notifier          *notify.Dispatcher
 	Metrics           *telemetry.Metrics
+	OnPendingEnqueue  func()
 }
 
 type activeRemoteRun struct {
@@ -85,9 +84,8 @@ type agentSession struct {
 	shellEnabled bool
 	connectedAt  time.Time
 
-	stream agentv1.AgentService_ConnectServer
+	conn   *transport.Conn
 	cancel context.CancelFunc
-	sendMu sync.Mutex
 
 	mu            sync.Mutex
 	lastHeartbeat time.Time
@@ -95,10 +93,8 @@ type agentSession struct {
 	closed        bool
 }
 
-func (s *agentSession) send(msg *agentv1.ServerMessage) error {
-	s.sendMu.Lock()
-	defer s.sendMu.Unlock()
-	return s.stream.Send(msg)
+func (s *agentSession) send(frameType transport.FrameType, payload any) error {
+	return s.conn.SendJSON(frameType, payload)
 }
 
 func (s *agentSession) freeSlots() int {
@@ -120,19 +116,21 @@ func (s *agentSession) activeCount() int {
 	return len(s.inFlight)
 }
 
-// Hub manages remote gRPC worker agent streams, dispatches label-matched runs,
-// streams redacted logs into logbus, and triggers automatic failover on disconnect.
+// Hub manages remote worker agent streams over the zero-dependency TKT1 framed TCP transport,
+// dispatches label-matched runs, streams redacted logs into logbus, and triggers automatic failover on disconnect.
 type Hub struct {
 	store             Store
 	broker            logbus.Broker
 	crypto            *security.CryptoBox
 	notifier          *notify.Dispatcher
 	metrics           *telemetry.Metrics
+	onPendingEnqueue  func()
 	serverInstanceID  string
 	agentToken        string
 	pollInterval      time.Duration
 	leaseDuration     time.Duration
 	heartbeatInterval time.Duration
+	handshakeTimeout  time.Duration
 	logger            *slog.Logger
 
 	wakeCh chan struct{}
@@ -152,6 +150,9 @@ func NewHub(store Store, broker logbus.Broker, opts HubOptions) *Hub {
 	if opts.HeartbeatInterval <= 0 {
 		opts.HeartbeatInterval = 10 * time.Second
 	}
+	if opts.HandshakeTimeout <= 0 {
+		opts.HandshakeTimeout = transport.DefaultHandshakeTimeout
+	}
 	if opts.Logger == nil {
 		opts.Logger = slog.Default()
 	}
@@ -161,33 +162,18 @@ func NewHub(store Store, broker logbus.Broker, opts HubOptions) *Hub {
 		crypto:            opts.CryptoBox,
 		notifier:          opts.Notifier,
 		metrics:           opts.Metrics,
+		onPendingEnqueue:  opts.OnPendingEnqueue,
 		serverInstanceID:  opts.ServerInstanceID,
 		agentToken:        strings.TrimSpace(opts.AgentToken),
 		pollInterval:      opts.PollInterval,
 		leaseDuration:     opts.LeaseDuration,
 		heartbeatInterval: opts.HeartbeatInterval,
+		handshakeTimeout:  opts.HandshakeTimeout,
 		logger:            opts.Logger,
 		wakeCh:            make(chan struct{}, 1),
 		sessions:          make(map[string]*agentSession),
 		runOwner:          make(map[uuid.UUID]string),
 	}
-}
-
-// NewGRPCServer constructs a gRPC server with keepalive policies and the Takt codec registered.
-func NewGRPCServer(hub *Hub) *grpc.Server {
-	opts := append(agentv1.ServerOptions(),
-		grpc.KeepaliveParams(keepalive.ServerParameters{
-			Time:    20 * time.Second,
-			Timeout: 10 * time.Second,
-		}),
-		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{
-			MinTime:             5 * time.Second,
-			PermitWithoutStream: true,
-		}),
-	)
-	srv := grpc.NewServer(opts...)
-	agentv1.RegisterAgentServiceServer(srv, hub)
-	return srv
 }
 
 // Notify wakes the remote dispatch loop immediately when a job is enqueued or an agent connects.
@@ -196,6 +182,13 @@ func (h *Hub) Notify() {
 	case h.wakeCh <- struct{}{}:
 	default:
 	}
+}
+
+func (h *Hub) pendingWakeFn() func() {
+	if h.onPendingEnqueue != nil {
+		return h.onPendingEnqueue
+	}
+	return h.Notify
 }
 
 // OnlineCount returns the number of currently connected remote agents.
@@ -217,17 +210,52 @@ func (h *Hub) CancelRun(runID uuid.UUID) bool {
 	if !ok || sess == nil {
 		return false
 	}
-	err := sess.send(&agentv1.ServerMessage{
-		CancelRun: &agentv1.CancelRun{
-			RunID:  runID.String(),
-			Reason: "canceled by control plane",
-		},
+	err := sess.send(transport.FrameCancelRun, transport.CancelRun{
+		RunID:  runID.String(),
+		Reason: "canceled by control plane",
 	})
 	if err != nil {
 		h.logger.Warn("send cancel to remote agent failed", "agent_id", agentID, "run_id", runID, "err", err)
 		return false
 	}
 	return true
+}
+
+// Serve accepts TKT1 TCP connections on lis until ctx is canceled or lis is closed.
+func (h *Hub) Serve(ctx context.Context, lis net.Listener) error {
+	var wg sync.WaitGroup
+	defer wg.Wait()
+
+	go func() {
+		<-ctx.Done()
+		_ = lis.Close()
+	}()
+
+	for {
+		raw, err := lis.Accept()
+		if err != nil {
+			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
+				return nil
+			}
+			var ne net.Error
+			if errors.As(err, &ne) && ne.Timeout() {
+				continue
+			}
+			return err
+		}
+		if tcp, ok := raw.(*net.TCPConn); ok {
+			_ = tcp.SetNoDelay(true)
+			_ = tcp.SetKeepAlive(true)
+			_ = tcp.SetKeepAlivePeriod(15 * time.Second)
+		}
+		wg.Add(1)
+		go func(c net.Conn) {
+			defer wg.Done()
+			if err := h.HandleConn(ctx, c); err != nil && ctx.Err() == nil {
+				h.logger.Debug("agent connection closed", "remote", c.RemoteAddr().String(), "err", err)
+			}
+		}(raw)
+	}
 }
 
 // Run polls and dispatches label-matched pending runs to online agents until ctx is canceled.
@@ -257,34 +285,73 @@ func (h *Hub) disconnectAll() {
 	h.mu.RUnlock()
 	for _, s := range list {
 		s.cancel()
+		_ = s.conn.Close()
 	}
 }
 
-// Connect implements the bidirectional streaming AgentService.Connect RPC.
-func (h *Hub) Connect(stream agentv1.AgentService_ConnectServer) error {
-	if err := h.authenticate(stream.Context()); err != nil {
+// HandleConn handles a single framed TCP bidirectional agent stream.
+func (h *Hub) HandleConn(ctx context.Context, raw net.Conn) error {
+	conn := transport.NewConn(raw)
+	defer conn.Close()
+
+	// Enforce explicit handshake read deadline before Register completes.
+	if err := conn.SetReadDeadline(time.Now().Add(h.handshakeTimeout)); err != nil {
 		return err
 	}
 
-	firstMsg, err := stream.Recv()
+	firstFrame, err := conn.ReadFrame()
 	if err != nil {
+		return fmt.Errorf("read register handshake: %w", err)
+	}
+	if firstFrame.Type != transport.FrameRegister {
+		_ = conn.SendJSON(transport.FrameRegisterAck, transport.RegisterAck{
+			Accepted: false,
+			Message:  "first frame must be Register",
+		})
+		return fmt.Errorf("unexpected initial frame %s", firstFrame.Type)
+	}
+
+	var reg transport.RegisterRequest
+	if err := firstFrame.Decode(&reg); err != nil {
+		_ = conn.SendJSON(transport.FrameRegisterAck, transport.RegisterAck{
+			Accepted: false,
+			Message:  "invalid register payload",
+		})
 		return err
 	}
-	if firstMsg == nil || firstMsg.Register == nil {
-		return status.Error(codes.InvalidArgument, "first message must be RegisterRequest")
+
+	if err := h.authenticateToken(reg.Token); err != nil {
+		_ = conn.SendJSON(transport.FrameRegisterAck, transport.RegisterAck{
+			Accepted: false,
+			Message:  "invalid agent token",
+		})
+		return err
 	}
-	reg := firstMsg.Register
+
 	agentID := strings.TrimSpace(reg.AgentID)
 	if agentID == "" {
-		return status.Error(codes.InvalidArgument, "agent_id must not be empty")
+		_ = conn.SendJSON(transport.FrameRegisterAck, transport.RegisterAck{
+			Accepted: false,
+			Message:  "agent_id must not be empty",
+		})
+		return errors.New("agent_id must not be empty")
 	}
+
+	// Handshake complete; clear handshake deadline for long-lived bidirectional stream.
+	_ = conn.SetReadDeadline(time.Time{})
+
 	concurrency := int(reg.Concurrency)
 	if concurrency <= 0 {
 		concurrency = 2
 	}
 
-	streamCtx, cancel := context.WithCancel(stream.Context())
+	streamCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+
+	go func() {
+		<-streamCtx.Done()
+		_ = conn.Close()
+	}()
 
 	now := time.Now().UTC()
 	labels := make(map[string]string, len(reg.Labels))
@@ -305,7 +372,7 @@ func (h *Hub) Connect(stream agentv1.AgentService_ConnectServer) error {
 		concurrency:   concurrency,
 		shellEnabled:  reg.ShellEnabled,
 		connectedAt:   now,
-		stream:        stream,
+		conn:          conn,
 		cancel:        cancel,
 		lastHeartbeat: now,
 		inFlight:      make(map[uuid.UUID]*activeRemoteRun),
@@ -314,6 +381,7 @@ func (h *Hub) Connect(stream agentv1.AgentService_ConnectServer) error {
 	h.mu.Lock()
 	if prev, exists := h.sessions[agentID]; exists {
 		prev.cancel()
+		_ = prev.conn.Close()
 	}
 	h.sessions[agentID] = sess
 	online := int64(len(h.sessions))
@@ -335,13 +403,11 @@ func (h *Hub) Connect(stream agentv1.AgentService_ConnectServer) error {
 		h.logger.Warn("persist agent online state failed", "agent_id", agentID, "err", err)
 	}
 
-	if err := sess.send(&agentv1.ServerMessage{
-		RegisterAck: &agentv1.RegisterAck{
-			Accepted:                 true,
-			Message:                  "registered",
-			HeartbeatIntervalSeconds: int32(h.heartbeatInterval.Seconds()),
-			ServerInstanceID:         h.serverInstanceID,
-		},
+	if err := sess.send(transport.FrameRegisterAck, transport.RegisterAck{
+		Accepted:                 true,
+		Message:                  "registered",
+		HeartbeatIntervalSeconds: int32(h.heartbeatInterval.Seconds()),
+		ServerInstanceID:         h.serverInstanceID,
 	}); err != nil {
 		h.cleanupSession(sess)
 		return err
@@ -359,46 +425,50 @@ func (h *Hub) Connect(stream agentv1.AgentService_ConnectServer) error {
 	defer h.cleanupSession(sess)
 
 	for {
-		msg, err := stream.Recv()
+		frame, err := conn.ReadFrame()
 		if err != nil {
-			if errors.Is(err, io.EOF) || streamCtx.Err() != nil {
+			if errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) || streamCtx.Err() != nil {
 				return nil
 			}
 			return err
 		}
-		if msg == nil {
-			continue
-		}
-		switch {
-		case msg.Heartbeat != nil:
-			h.handleHeartbeat(sess, msg.Heartbeat)
-		case msg.LogChunk != nil:
-			h.handleLogChunk(sess, msg.LogChunk)
-		case msg.RunResult != nil:
-			h.handleRunResult(sess, msg.RunResult)
+
+		switch frame.Type {
+		case transport.FrameHeartbeat:
+			var hb transport.Heartbeat
+			if err := frame.Decode(&hb); err == nil {
+				h.handleHeartbeat(sess, &hb)
+			}
+		case transport.FramePing:
+			var p transport.Ping
+			_ = frame.Decode(&p)
+			_ = sess.send(transport.FramePong, p)
+		case transport.FrameLogChunk:
+			var chunk transport.LogChunk
+			if err := frame.Decode(&chunk); err == nil {
+				h.handleLogChunk(sess, &chunk)
+			}
+		case transport.FrameRunResult:
+			var res transport.RunResult
+			if err := frame.Decode(&res); err == nil {
+				h.handleRunResult(sess, &res)
+			}
 		}
 	}
 }
 
-func (h *Hub) authenticate(ctx context.Context) error {
+func (h *Hub) authenticateToken(token string) error {
 	if h.agentToken == "" {
 		return nil
 	}
-	md, ok := metadata.FromIncomingContext(ctx)
-	if !ok {
-		return status.Error(codes.Unauthenticated, "missing agent authorization metadata")
+	trimmed := strings.TrimSpace(token)
+	if len(trimmed) != len(h.agentToken) {
+		return errors.New("invalid agent token")
 	}
-	vals := md.Get("authorization")
-	for _, raw := range vals {
-		token := strings.TrimSpace(raw)
-		if strings.HasPrefix(strings.ToLower(token), "bearer ") {
-			token = strings.TrimSpace(token[7:])
-		}
-		if subtle.ConstantTimeCompare([]byte(token), []byte(h.agentToken)) == 1 {
-			return nil
-		}
+	if subtle.ConstantTimeCompare([]byte(trimmed), []byte(h.agentToken)) != 1 {
+		return errors.New("invalid agent token")
 	}
-	return status.Error(codes.Unauthenticated, "invalid agent token")
+	return nil
 }
 
 func (h *Hub) dispatchAll(ctx context.Context) {
@@ -417,7 +487,6 @@ func (h *Hub) dispatchAll(ctx context.Context) {
 		return
 	}
 
-	// Least-loaded scheduling across matching online agents.
 	sort.Slice(candidates, func(i, j int) bool {
 		li := float64(candidates[i].activeCount()) / float64(candidates[i].concurrency)
 		lj := float64(candidates[j].activeCount()) / float64(candidates[j].concurrency)
@@ -499,17 +568,15 @@ func (h *Hub) assignRunToSession(ctx context.Context, sess *agentSession, run mo
 	if timeoutSec <= 0 {
 		timeoutSec = 30
 	}
-	err = sess.send(&agentv1.ServerMessage{
-		AssignRun: &agentv1.AssignRun{
-			RunID:          run.ID.String(),
-			JobID:          job.ID.String(),
-			JobName:        job.Name,
-			Kind:           string(job.Kind),
-			SpecJSON:       resolvedJob.Spec,
-			TimeoutSeconds: int32(timeoutSec),
-			Attempt:        int32(run.Attempt),
-			TraceParent:    tc.TraceParent(),
-		},
+	err = sess.send(transport.FrameAssignRun, transport.AssignRun{
+		RunID:          run.ID.String(),
+		JobID:          job.ID.String(),
+		JobName:        job.Name,
+		Kind:           string(job.Kind),
+		SpecJSON:       resolvedJob.Spec,
+		TimeoutSeconds: int32(timeoutSec),
+		Attempt:        int32(run.Attempt),
+		TraceParent:    tc.TraceParent(),
 	})
 	if err != nil {
 		h.logger.Warn("push assign_run to agent failed; triggering failover", "agent_id", sess.id, "run_id", run.ID, "err", err)
@@ -526,7 +593,7 @@ func (h *Hub) assignRunToSession(ctx context.Context, sess *agentSession, run mo
 	_ = h.store.UpdateAgentHeartbeat(context.Background(), sess.id, activeCount, time.Now().UTC())
 }
 
-func (h *Hub) handleHeartbeat(sess *agentSession, hb *agentv1.Heartbeat) {
+func (h *Hub) handleHeartbeat(sess *agentSession, hb *transport.Heartbeat) {
 	now := time.Now().UTC()
 	sess.mu.Lock()
 	sess.lastHeartbeat = now
@@ -543,13 +610,12 @@ func (h *Hub) handleHeartbeat(sess *agentSession, hb *agentv1.Heartbeat) {
 		if err != nil {
 			h.logger.Warn("renew remote run lease failed", "agent_id", sess.id, "run_id", runID, "err", err)
 		} else if !ok {
-			// Run was canceled externally; stop it on the agent.
 			_ = h.CancelRun(runID)
 		}
 	}
 }
 
-func (h *Hub) handleLogChunk(sess *agentSession, chunk *agentv1.LogChunk) {
+func (h *Hub) handleLogChunk(sess *agentSession, chunk *transport.LogChunk) {
 	runID, err := uuid.Parse(chunk.RunID)
 	if err != nil {
 		return
@@ -567,7 +633,7 @@ func (h *Hub) handleLogChunk(sess *agentSession, chunk *agentv1.LogChunk) {
 	h.emitRunLog(active, stream, chunk.Content)
 }
 
-func (h *Hub) handleRunResult(sess *agentSession, res *agentv1.RunResult) {
+func (h *Hub) handleRunResult(sess *agentSession, res *transport.RunResult) {
 	runID, err := uuid.Parse(res.RunID)
 	if err != nil {
 		return
@@ -631,6 +697,13 @@ func (h *Hub) handleRunResult(sess *agentSession, res *agentv1.RunResult) {
 	}
 
 	h.maybeDispatchAlerts(active, statusVal, errMsg, finishedAt)
+
+	terminalRun := active.run
+	terminalRun.Status = statusVal
+	terminalRun.FinishedAt = &finishedAt
+	if n := runner.TriggerDownstream(context.Background(), h.store, terminalRun, h.logger, h.pendingWakeFn()); n > 0 {
+		h.emitRunLog(active, model.LogSystem, fmt.Sprintf("triggered %d downstream DAG run(s)", n))
+	}
 	h.Notify()
 }
 
@@ -680,7 +753,6 @@ func (h *Hub) cleanupSession(sess *agentSession) {
 func (h *Hub) failoverRun(sess *agentSession, active *activeRemoteRun, reason string) {
 	maxFailoverAttempt := active.job.MaxRetries
 	if maxFailoverAttempt < 1 {
-		// Allow at least 1 transparent failover when an agent drops mid-run.
 		maxFailoverAttempt = 1
 	}
 
@@ -701,6 +773,13 @@ func (h *Hub) failoverRun(sess *agentSession, active *activeRemoteRun, reason st
 	_ = h.store.CompleteRun(context.Background(), active.run.ID, model.RunFailed, nil, reason, finishedAt)
 	h.metrics.RecordRunCompleted("remote", string(model.RunFailed), time.Since(active.startedAt))
 	h.maybeDispatchAlerts(active, model.RunFailed, reason, finishedAt)
+
+	terminalRun := active.run
+	terminalRun.Status = model.RunFailed
+	terminalRun.FinishedAt = &finishedAt
+	if n := runner.TriggerDownstream(context.Background(), h.store, terminalRun, h.logger, h.pendingWakeFn()); n > 0 {
+		h.emitRunLog(active, model.LogSystem, fmt.Sprintf("triggered %d downstream DAG run(s)", n))
+	}
 	h.broker.CloseRun(active.run.ID)
 }
 

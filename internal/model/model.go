@@ -36,7 +36,20 @@ type TriggerType string
 const (
 	TriggerSchedule TriggerType = "schedule"
 	TriggerManual   TriggerType = "manual"
+	TriggerDAG      TriggerType = "dag"
 )
+
+type TriggerCondition string
+
+const (
+	TriggerConditionOnSuccess TriggerCondition = "on_success"
+	TriggerConditionOnFailure TriggerCondition = "on_failure"
+	TriggerConditionAlways    TriggerCondition = "always"
+)
+
+func (c TriggerCondition) Valid() bool {
+	return c == TriggerConditionOnSuccess || c == TriggerConditionOnFailure || c == TriggerConditionAlways
+}
 
 type RunStatus string
 
@@ -84,28 +97,31 @@ type ShellSpec struct {
 }
 
 type Job struct {
-	ID              uuid.UUID         `json:"id"`
-	Name            string            `json:"name"`
-	Kind            JobKind           `json:"kind"`
-	Schedule        string            `json:"schedule"`
-	Timezone        string            `json:"timezone"`
-	OverlapPolicy   OverlapPolicy     `json:"overlap_policy"`
-	TimeoutSeconds  int               `json:"timeout_seconds"`
-	MaxRetries      int               `json:"max_retries"`
-	Spec            json.RawMessage   `json:"spec"`
-	Enabled         bool              `json:"enabled"`
-	AlertChannelIDs []uuid.UUID       `json:"alert_channel_ids"`
-	AlertOnRecovery bool              `json:"alert_on_recovery"`
-	TargetLabels    map[string]string `json:"target_labels"`
-	NextRunAt       *time.Time        `json:"next_run_at,omitempty"`
-	CreatedAt       time.Time         `json:"created_at"`
-	UpdatedAt       time.Time         `json:"updated_at"`
+	ID               uuid.UUID         `json:"id"`
+	Name             string            `json:"name"`
+	Kind             JobKind           `json:"kind"`
+	Schedule         string            `json:"schedule"`
+	Timezone         string            `json:"timezone"`
+	OverlapPolicy    OverlapPolicy     `json:"overlap_policy"`
+	TimeoutSeconds   int               `json:"timeout_seconds"`
+	MaxRetries       int               `json:"max_retries"`
+	Spec             json.RawMessage   `json:"spec"`
+	Enabled          bool              `json:"enabled"`
+	AlertChannelIDs  []uuid.UUID       `json:"alert_channel_ids"`
+	AlertOnRecovery  bool              `json:"alert_on_recovery"`
+	TargetLabels     map[string]string `json:"target_labels"`
+	DependsOn        []uuid.UUID       `json:"depends_on"`
+	TriggerCondition TriggerCondition  `json:"trigger_condition"`
+	NextRunAt        *time.Time        `json:"next_run_at,omitempty"`
+	CreatedAt        time.Time         `json:"created_at"`
+	UpdatedAt        time.Time         `json:"updated_at"`
 }
 
 type JobRun struct {
 	ID           uuid.UUID   `json:"id"`
 	JobID        uuid.UUID   `json:"job_id"`
 	JobName      string      `json:"job_name,omitempty"`
+	ParentRunID  *uuid.UUID  `json:"parent_run_id,omitempty"`
 	TriggerType  TriggerType `json:"trigger_type"`
 	ScheduledAt  time.Time   `json:"scheduled_at"`
 	Status       RunStatus   `json:"status"`

@@ -247,6 +247,21 @@ func (m *memServiceStore) ListAlertEvents(_ context.Context, _ int) ([]model.Ale
 	return append([]model.AlertEvent(nil), m.events...), nil
 }
 
+func (m *memServiceStore) ListDownstreamJobs(_ context.Context, upstreamJobID uuid.UUID) ([]model.Job, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []model.Job
+	for _, j := range m.jobs {
+		for _, dep := range j.DependsOn {
+			if dep == upstreamJobID {
+				out = append(out, j)
+				break
+			}
+		}
+	}
+	return out, nil
+}
+
 func TestAPI_SecurityDefaultsAndSSEStream(t *testing.T) {
 	store := newMemServiceStore()
 	broker := logbus.NewMemoryBroker(16, 16)
@@ -476,5 +491,139 @@ func TestAPI_M3MetricsPprofAndAgents(t *testing.T) {
 	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "takt_http_requests_total") {
 		t.Fatalf("expected Prometheus metrics payload, got %d:\n%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestAPI_DAGValidationFilteringAndStaticFallbackGuards(t *testing.T) {
+	store := newMemServiceStore()
+	broker := logbus.NewMemoryBroker(16, 16)
+	disp := executor.NewDispatcher(true, true, 4096)
+	svc := service.New(store, disp, broker, nil)
+
+	staticSentinel := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte("SPA_INDEX"))
+	})
+	handler := NewRouter(svc, RouterOptions{
+		StaticHandler: staticSentinel,
+		EnablePprof:   false,
+	})
+
+	// 1. Create upstream job A.
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/jobs", bytes.NewBufferString(`{
+		"name":"alpha-probe",
+		"kind":"http_probe",
+		"schedule":"*/5 * * * *",
+		"spec":{"url":"https://example.com"}
+	}`)))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create alpha failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var jobA model.Job
+	_ = json.Unmarshal(rec.Body.Bytes(), &jobA)
+
+	// 2. Reject missing depends_on UUID with 400.
+	missingID := uuid.New()
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/jobs", bytes.NewBufferString(`{
+		"name":"bad-dep",
+		"kind":"http_probe",
+		"schedule":"@hourly",
+		"depends_on":["`+missingID.String()+`"],
+		"spec":{"url":"https://example.com"}
+	}`)))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for non-existent depends_on, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 3. Create downstream job B depending on A.
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/jobs", bytes.NewBufferString(`{
+		"name":"beta-shell",
+		"kind":"shell",
+		"schedule":"@hourly",
+		"enabled":false,
+		"depends_on":["`+jobA.ID.String()+`"],
+		"trigger_condition":"on_success",
+		"spec":{"command":"echo done"}
+	}`)))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create beta failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var jobB model.Job
+	_ = json.Unmarshal(rec.Body.Bytes(), &jobB)
+
+	// 4. Reject self-dependency and cycle A -> B -> A with 400.
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/api/v1/jobs/"+jobA.ID.String(), bytes.NewBufferString(`{
+		"name":"alpha-probe",
+		"kind":"http_probe",
+		"schedule":"*/5 * * * *",
+		"depends_on":["`+jobA.ID.String()+`"],
+		"spec":{"url":"https://example.com"}
+	}`)))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for self-dependency, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/api/v1/jobs/"+jobA.ID.String(), bytes.NewBufferString(`{
+		"name":"alpha-probe",
+		"kind":"http_probe",
+		"schedule":"*/5 * * * *",
+		"depends_on":["`+jobB.ID.String()+`"],
+		"spec":{"url":"https://example.com"}
+	}`)))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for cycle A->B->A, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 5. GET /api/v1/jobs/{id}/dag returns upstream & downstream.
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/jobs/"+jobA.ID.String()+"/dag", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /dag failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var dag service.JobDAG
+	if err := json.Unmarshal(rec.Body.Bytes(), &dag); err != nil {
+		t.Fatalf("decode dag: %v", err)
+	}
+	if len(dag.Upstream) != 0 || len(dag.Downstream) != 1 || dag.Downstream[0].ID != jobB.ID {
+		t.Fatalf("unexpected DAG response for jobA: %+v", dag)
+	}
+
+	// 6. Query filters on GET /api/v1/jobs.
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/jobs?q=beta&kind=shell&enabled=false", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET filtered jobs failed: %d", rec.Code)
+	}
+	var listResp struct {
+		Items []model.Job `json:"items"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &listResp)
+	if len(listResp.Items) != 1 || listResp.Items[0].ID != jobB.ID {
+		t.Fatalf("expected only jobB from filtered list, got %+v", listResp.Items)
+	}
+
+	// 7. Unmatched /api/* and disabled /debug/pprof/* MUST return 404 JSON, never StaticHandler SPA.
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/unknown-route", nil))
+	if rec.Code != http.StatusNotFound || strings.Contains(rec.Body.String(), "SPA_INDEX") {
+		t.Fatalf("expected 404 JSON for unmatched /api/*, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/debug/pprof/", nil))
+	if rec.Code != http.StatusNotFound || strings.Contains(rec.Body.String(), "SPA_INDEX") {
+		t.Fatalf("expected 404 JSON for disabled /debug/pprof/, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 8. Non-API path delegates to StaticHandler.
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/jobs", nil))
+	if rec.Code != http.StatusOK || rec.Body.String() != "SPA_INDEX" {
+		t.Fatalf("expected StaticHandler for /jobs, got %d: %s", rec.Code, rec.Body.String())
 	}
 }

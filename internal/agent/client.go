@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -13,12 +14,8 @@ import (
 
 	"github.com/MiraiNoShiori/takt/internal/executor"
 	"github.com/MiraiNoShiori/takt/internal/model"
-	agentv1 "github.com/MiraiNoShiori/takt/proto/agent/v1"
+	"github.com/MiraiNoShiori/takt/internal/transport"
 	"github.com/google/uuid"
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials/insecure"
-	"google.golang.org/grpc/keepalive"
-	"google.golang.org/grpc/metadata"
 )
 
 type ClientOptions struct {
@@ -33,8 +30,8 @@ type ClientOptions struct {
 	Logger           *slog.Logger
 }
 
-// Client connects to a Takt server over gRPC bidirectional streaming, executes assigned jobs
-// locally using the guarded executor dispatcher, and streams logs and results back in real time.
+// Client connects to a Takt server over the zero-dependency TKT1 framed TCP transport,
+// executes assigned jobs locally using the guarded executor dispatcher, and streams logs and results back in real time.
 type Client struct {
 	opts       ClientOptions
 	dispatcher *executor.Dispatcher
@@ -68,7 +65,7 @@ func NewClient(dispatcher *executor.Dispatcher, opts ClientOptions) *Client {
 	}
 }
 
-// Run maintains a resilient gRPC stream with automatic exponential reconnect until ctx is canceled.
+// Run maintains a resilient framed TCP stream with automatic exponential reconnect until ctx is canceled.
 func (c *Client) Run(ctx context.Context) error {
 	backoff := c.opts.ReconnectBackoff
 	maxBackoff := 30 * time.Second
@@ -104,15 +101,7 @@ func (c *Client) RunOnce(ctx context.Context) error {
 }
 
 func (c *Client) runOnce(ctx context.Context) error {
-	conn, err := grpc.NewClient(
-		c.opts.ServerAddr,
-		grpc.WithTransportCredentials(insecure.NewCredentials()),
-		grpc.WithKeepaliveParams(keepalive.ClientParameters{
-			Time:                15 * time.Second,
-			Timeout:             8 * time.Second,
-			PermitWithoutStream: true,
-		}),
-	)
+	conn, err := transport.Dial(ctx, c.opts.ServerAddr)
 	if err != nil {
 		return fmt.Errorf("dial takt server: %w", err)
 	}
@@ -120,48 +109,48 @@ func (c *Client) runOnce(ctx context.Context) error {
 
 	streamCtx, cancelStream := context.WithCancel(ctx)
 	defer cancelStream()
-	if c.opts.Token != "" {
-		streamCtx = metadata.AppendToOutgoingContext(streamCtx, "authorization", "Bearer "+c.opts.Token)
-	}
 
-	client := agentv1.NewAgentServiceClient(conn)
-	stream, err := client.Connect(streamCtx)
-	if err != nil {
-		return fmt.Errorf("open agent stream: %w", err)
-	}
+	go func() {
+		<-streamCtx.Done()
+		_ = conn.Close()
+	}()
 
 	hostname, _ := os.Hostname()
-	var sendMu sync.Mutex
-	safeSend := func(msg *agentv1.AgentMessage) error {
-		sendMu.Lock()
-		defer sendMu.Unlock()
-		return stream.Send(msg)
-	}
-
-	if err := safeSend(&agentv1.AgentMessage{
-		Register: &agentv1.RegisterRequest{
-			AgentID:      c.opts.AgentID,
-			Hostname:     hostname,
-			Version:      c.opts.Version,
-			Labels:       c.opts.Labels,
-			Concurrency:  int32(c.opts.Concurrency),
-			ShellEnabled: c.dispatcher.ShellEnabled(),
-		},
+	_ = conn.SetReadDeadline(time.Now().Add(transport.DefaultHandshakeTimeout))
+	if err := conn.SendJSON(transport.FrameRegister, transport.RegisterRequest{
+		AgentID:      c.opts.AgentID,
+		Hostname:     hostname,
+		Version:      c.opts.Version,
+		Token:        c.opts.Token,
+		Labels:       c.opts.Labels,
+		Concurrency:  int32(c.opts.Concurrency),
+		ShellEnabled: c.dispatcher.ShellEnabled(),
 	}); err != nil {
 		return fmt.Errorf("send register: %w", err)
 	}
 
-	ackMsg, err := stream.Recv()
+	ackFrame, err := conn.ReadFrame()
 	if err != nil {
 		return fmt.Errorf("receive register ack: %w", err)
 	}
-	if ackMsg == nil || ackMsg.RegisterAck == nil || !ackMsg.RegisterAck.Accepted {
+	if ackFrame.Type != transport.FrameRegisterAck {
+		return fmt.Errorf("unexpected handshake response frame: %s", ackFrame.Type)
+	}
+	var ack transport.RegisterAck
+	if err := ackFrame.Decode(&ack); err != nil {
+		return fmt.Errorf("decode register ack: %w", err)
+	}
+	if !ack.Accepted {
+		if ack.Message != "" {
+			return fmt.Errorf("agent registration rejected: %s", ack.Message)
+		}
 		return fmt.Errorf("agent registration rejected")
 	}
+	_ = conn.SetReadDeadline(time.Time{})
 
 	hbInterval := c.opts.Heartbeat
-	if ackMsg.RegisterAck.HeartbeatIntervalSeconds > 0 {
-		serverInterval := time.Duration(ackMsg.RegisterAck.HeartbeatIntervalSeconds) * time.Second
+	if ack.HeartbeatIntervalSeconds > 0 {
+		serverInterval := time.Duration(ack.HeartbeatIntervalSeconds) * time.Second
 		if serverInterval < hbInterval {
 			hbInterval = serverInterval
 		}
@@ -170,7 +159,7 @@ func (c *Client) runOnce(ctx context.Context) error {
 	c.logger.Info("agent registered with takt server",
 		"agent_id", c.opts.AgentID,
 		"server", c.opts.ServerAddr,
-		"server_instance", ackMsg.RegisterAck.ServerInstanceID,
+		"server_instance", ack.ServerInstanceID,
 		"labels", c.opts.Labels,
 		"concurrency", c.opts.Concurrency,
 		"shell_enabled", c.dispatcher.ShellEnabled(),
@@ -192,12 +181,10 @@ func (c *Client) runOnce(ctx context.Context) error {
 			case <-streamCtx.Done():
 				return
 			case <-ticker.C:
-				if err := safeSend(&agentv1.AgentMessage{
-					Heartbeat: &agentv1.Heartbeat{
-						AgentID:         c.opts.AgentID,
-						ActiveRuns:      activeCount.Load(),
-						TimestampUnixMs: time.Now().UTC().UnixMilli(),
-					},
+				if err := conn.SendJSON(transport.FrameHeartbeat, transport.Heartbeat{
+					AgentID:         c.opts.AgentID,
+					ActiveRuns:      activeCount.Load(),
+					TimestampUnixMs: time.Now().UTC().UnixMilli(),
 				}); err != nil {
 					cancelStream()
 					return
@@ -208,28 +195,35 @@ func (c *Client) runOnce(ctx context.Context) error {
 
 	var recvErr error
 	for {
-		msg, err := stream.Recv()
+		frame, err := conn.ReadFrame()
 		if err != nil {
-			if !errors.Is(err, io.EOF) && ctx.Err() == nil {
+			if !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) && ctx.Err() == nil {
 				recvErr = err
 			}
 			break
 		}
-		if msg == nil {
-			continue
-		}
-		switch {
-		case msg.AssignRun != nil:
-			assign := msg.AssignRun
+		switch frame.Type {
+		case transport.FrameAssignRun:
+			var assign transport.AssignRun
+			if err := frame.Decode(&assign); err != nil {
+				continue
+			}
 			wg.Add(1)
-			go func() {
+			go func(a transport.AssignRun) {
 				defer wg.Done()
 				activeCount.Add(1)
 				defer activeCount.Add(-1)
-				c.executeAssigned(streamCtx, assign, safeSend)
-			}()
-		case msg.CancelRun != nil:
-			c.cancelAssigned(msg.CancelRun.RunID)
+				c.executeAssigned(streamCtx, &a, conn)
+			}(assign)
+		case transport.FrameCancelRun:
+			var cancelMsg transport.CancelRun
+			if err := frame.Decode(&cancelMsg); err == nil {
+				c.cancelAssigned(cancelMsg.RunID)
+			}
+		case transport.FramePing:
+			var p transport.Ping
+			_ = frame.Decode(&p)
+			_ = conn.SendJSON(transport.FramePong, p)
 		}
 	}
 
@@ -240,7 +234,7 @@ func (c *Client) runOnce(ctx context.Context) error {
 	return recvErr
 }
 
-func (c *Client) executeAssigned(baseCtx context.Context, assign *agentv1.AssignRun, send func(*agentv1.AgentMessage) error) {
+func (c *Client) executeAssigned(baseCtx context.Context, assign *transport.AssignRun, conn *transport.Conn) {
 	timeout := time.Duration(assign.TimeoutSeconds) * time.Second
 	if timeout <= 0 {
 		timeout = 30 * time.Second
@@ -267,18 +261,16 @@ func (c *Client) executeAssigned(baseCtx context.Context, assign *agentv1.Assign
 	}
 
 	emit := func(stream model.LogStream, content string) {
-		_ = send(&agentv1.AgentMessage{
-			LogChunk: &agentv1.LogChunk{
-				RunID:           assign.RunID,
-				Stream:          string(stream),
-				Content:         content,
-				TimestampUnixMs: time.Now().UTC().UnixMilli(),
-			},
+		_ = conn.SendJSON(transport.FrameLogChunk, transport.LogChunk{
+			RunID:           assign.RunID,
+			Stream:          string(stream),
+			Content:         content,
+			TimestampUnixMs: time.Now().UTC().UnixMilli(),
 		})
 	}
 
 	result := c.dispatcher.Execute(runCtx, job, emit)
-	resMsg := &agentv1.RunResult{
+	resMsg := transport.RunResult{
 		RunID:            assign.RunID,
 		Status:           string(result.Status),
 		ErrorMessage:     result.ErrorMessage,
@@ -288,7 +280,7 @@ func (c *Client) executeAssigned(baseCtx context.Context, assign *agentv1.Assign
 		resMsg.HasExitCode = true
 		resMsg.ExitCode = int32(*result.ExitCode)
 	}
-	if err := send(&agentv1.AgentMessage{RunResult: resMsg}); err != nil {
+	if err := conn.SendJSON(transport.FrameRunResult, resMsg); err != nil {
 		c.logger.Warn("send run result failed", "run_id", assign.RunID, "err", err)
 	}
 }

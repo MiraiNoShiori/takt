@@ -1,20 +1,33 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { Suspense, lazy, useCallback, useEffect, useMemo, useState } from 'react'
 import { APIError, api } from './api'
-import { AgentsView } from './components/AgentsView'
-import { AlertsView } from './components/AlertsView'
-import { JobModal } from './components/JobModal'
-import { RunsView } from './components/RunsView'
-import { SecretsView } from './components/SecretsView'
+import { filterJobs, resolveJobNames, toJobUpdateInput } from './lib/dag.ts'
 import type {
   AgentNode,
   AlertChannel,
   AlertEvent,
   AuthState,
   Job,
+  JobKind,
   JobRun,
   MetricsSummary,
   SecretItem,
 } from './types'
+
+const RunsView = lazy(() =>
+  import('./components/RunsView').then((m) => ({ default: m.RunsView })),
+)
+const AgentsView = lazy(() =>
+  import('./components/AgentsView').then((m) => ({ default: m.AgentsView })),
+)
+const AlertsView = lazy(() =>
+  import('./components/AlertsView').then((m) => ({ default: m.AlertsView })),
+)
+const SecretsView = lazy(() =>
+  import('./components/SecretsView').then((m) => ({ default: m.SecretsView })),
+)
+const JobModal = lazy(() =>
+  import('./components/JobModal').then((m) => ({ default: m.JobModal })),
+)
 
 type Tab = 'jobs' | 'runs' | 'agents' | 'alerts' | 'secrets'
 
@@ -34,6 +47,11 @@ export function App() {
   const [metrics, setMetrics] = useState<MetricsSummary | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
+
+  const [searchQuery, setSearchQuery] = useState('')
+  const [kindFilter, setKindFilter] = useState<JobKind | ''>('')
+  const [enabledFilter, setEnabledFilter] = useState<'true' | 'false' | ''>('')
+  const [autoRefresh, setAutoRefresh] = useState(false)
 
   const [modalOpen, setModalOpen] = useState(false)
   const [editingJob, setEditingJob] = useState<Job | null>(null)
@@ -88,6 +106,14 @@ export function App() {
     })()
   }, [loadAuth, loadWorkspace])
 
+  useEffect(() => {
+    if (!autoRefresh || !auth?.authenticated) return
+    const timer = window.setInterval(() => {
+      void loadWorkspace()
+    }, 5000)
+    return () => window.clearInterval(timer)
+  }, [autoRefresh, auth?.authenticated, loadWorkspace])
+
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault()
     setLoginError(null)
@@ -108,6 +134,7 @@ export function App() {
 
   const handleLogout = async () => {
     await api.logout()
+    setAutoRefresh(false)
     setJobs([])
     setRuns([])
     setChannels([])
@@ -135,20 +162,7 @@ export function App() {
   const handleToggleEnabled = async (job: Job) => {
     setError(null)
     try {
-      await api.updateJob(job.id, {
-        name: job.name,
-        kind: job.kind,
-        schedule: job.schedule,
-        timezone: job.timezone,
-        overlap_policy: job.overlap_policy,
-        timeout_seconds: job.timeout_seconds,
-        max_retries: job.max_retries,
-        spec: job.spec,
-        enabled: !job.enabled,
-        alert_channel_ids: job.alert_channel_ids ?? [],
-        alert_on_recovery: job.alert_on_recovery,
-        target_labels: job.target_labels ?? {},
-      })
+      await api.updateJob(job.id, toJobUpdateInput(job, { enabled: !job.enabled }))
       await loadWorkspace()
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to update job')
@@ -160,6 +174,21 @@ export function App() {
     await api.deleteJob(job.id)
     await loadWorkspace()
   }
+
+  const filteredJobs = useMemo(
+    () =>
+      filterJobs(jobs, {
+        q: searchQuery,
+        kind: kindFilter,
+        enabled: enabledFilter,
+      }),
+    [jobs, searchQuery, kindFilter, enabledFilter],
+  )
+
+  const modalJobs = useMemo(
+    () => jobs.filter((j) => j.id !== editingJob?.id),
+    [jobs, editingJob?.id],
+  )
 
   const stats = useMemo(() => {
     const activeJobs = jobs.filter((j) => j.enabled).length
@@ -298,7 +327,7 @@ export function App() {
               <div>
                 <h1>Scheduled jobs</h1>
                 <p className="page-subtitle">
-                  Manage recurring HTTP probes and guarded shell jobs with PostgreSQL lease safety.
+                  Manage recurring HTTP probes, guarded shell jobs, and downstream DAG workflows.
                 </p>
               </div>
             </div>
@@ -342,10 +371,53 @@ export function App() {
 
             <div className="panel">
               <div className="panel-header">
-                <h2 className="panel-title">Job inventory</h2>
-                <button type="button" className="btn-secondary" onClick={() => void loadWorkspace()}>
-                  Refresh
-                </button>
+                <h2 className="panel-title">
+                  Job inventory ({filteredJobs.length}
+                  {filteredJobs.length !== jobs.length ? ` of ${jobs.length}` : ''})
+                </h2>
+                <div className="filter-bar">
+                  <input
+                    type="search"
+                    aria-label="Search jobs"
+                    className="filter-input"
+                    placeholder="Filter name, schedule, URL..."
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                  />
+                  <select
+                    aria-label="Filter by kind"
+                    className="filter-select"
+                    value={kindFilter}
+                    onChange={(e) => setKindFilter(e.target.value as JobKind | '')}
+                  >
+                    <option value="">All kinds</option>
+                    <option value="http_probe">http_probe</option>
+                    <option value="shell">shell</option>
+                  </select>
+                  <select
+                    aria-label="Filter by status"
+                    className="filter-select"
+                    value={enabledFilter}
+                    onChange={(e) =>
+                      setEnabledFilter(e.target.value as 'true' | 'false' | '')
+                    }
+                  >
+                    <option value="">All states</option>
+                    <option value="true">Enabled</option>
+                    <option value="false">Paused</option>
+                  </select>
+                  <label className="checkbox-row" style={{ whiteSpace: 'nowrap' }}>
+                    <input
+                      type="checkbox"
+                      checked={autoRefresh}
+                      onChange={(e) => setAutoRefresh(e.target.checked)}
+                    />
+                    <span>Live 5s</span>
+                  </label>
+                  <button type="button" className="btn-secondary" onClick={() => void loadWorkspace()}>
+                    Refresh
+                  </button>
+                </div>
               </div>
               <div className="table-scroll">
                 <table className="data-table">
@@ -355,99 +427,109 @@ export function App() {
                       <th>Job</th>
                       <th>Schedule</th>
                       <th>Next trigger</th>
-                      <th>Policy</th>
+                      <th>Policy & DAG</th>
                       <th>Actions</th>
                     </tr>
                   </thead>
                   <tbody>
-                    {jobs.length === 0 ? (
+                    {filteredJobs.length === 0 ? (
                       <tr>
                         <td colSpan={6} className="empty-state">
-                          No jobs defined yet. Click New job to create your first HTTP probe or
-                          scheduled task.
+                          {jobs.length === 0
+                            ? 'No jobs defined yet. Click New job to create your first HTTP probe or scheduled task.'
+                            : 'No jobs match the current search or filter criteria.'}
                         </td>
                       </tr>
                     ) : (
-                      jobs.map((job) => (
-                        <tr key={job.id}>
-                          <td>
-                            <label className="switch" aria-label={`Toggle ${job.name}`}>
-                              <input
-                                type="checkbox"
-                                checked={job.enabled}
-                                onChange={() => void handleToggleEnabled(job)}
-                              />
-                              <span className="switch-track" />
-                            </label>
-                          </td>
-                          <td>
-                            <div className="row-primary">{job.name}</div>
-                            <div className="row-secondary mono">
-                              {job.kind}{' '}
-                              {job.kind === 'http_probe'
-                                ? (job.spec as { url?: string }).url
-                                : (job.spec as { command?: string }).command}
-                            </div>
-                          </td>
-                          <td>
-                            <div className="mono">{job.schedule}</div>
-                            <div className="row-secondary">{job.timezone}</div>
-                          </td>
-                          <td className="tabular row-secondary">
-                            {job.next_run_at ? new Date(job.next_run_at).toLocaleString() : 'Paused'}
-                          </td>
-                          <td>
-                            <div className="mono">{job.overlap_policy}</div>
-                            <div className="row-secondary">
-                              {job.timeout_seconds}s · {job.max_retries} retries
-                              {job.target_labels && Object.keys(job.target_labels).length > 0
-                                ? ` · remote(${Object.entries(job.target_labels)
-                                    .map(([k, v]) => `${k}=${v}`)
-                                    .join(',')})`
-                                : ' · local'}
-                            </div>
-                          </td>
-                          <td>
-                            <div className="actions-inline">
-                              <button
-                                type="button"
-                                className="btn-link"
-                                onClick={() => void handleTrigger(job)}
-                              >
-                                Run now
-                              </button>
-                              <button
-                                type="button"
-                                className="btn-link"
-                                onClick={() => {
-                                  setRunsJobFilter(job.id)
-                                  setSelectedRunID(null)
-                                  setTab('runs')
-                                }}
-                              >
-                                Logs
-                              </button>
-                              <button
-                                type="button"
-                                className="btn-link"
-                                onClick={() => {
-                                  setEditingJob(job)
-                                  setModalOpen(true)
-                                }}
-                              >
-                                Edit
-                              </button>
-                              <button
-                                type="button"
-                                className="btn-link danger"
-                                onClick={() => void handleDeleteJob(job)}
-                              >
-                                Delete
-                              </button>
-                            </div>
-                          </td>
-                        </tr>
-                      ))
+                      filteredJobs.map((job) => {
+                        const upstreamNames = resolveJobNames(jobs, job.depends_on)
+                        return (
+                          <tr key={job.id}>
+                            <td>
+                              <label className="switch" aria-label={`Toggle ${job.name}`}>
+                                <input
+                                  type="checkbox"
+                                  checked={job.enabled}
+                                  onChange={() => void handleToggleEnabled(job)}
+                                />
+                                <span className="switch-track" />
+                              </label>
+                            </td>
+                            <td>
+                              <div className="row-primary">{job.name}</div>
+                              <div className="row-secondary mono">
+                                {job.kind}{' '}
+                                {job.kind === 'http_probe'
+                                  ? (job.spec as { url?: string }).url
+                                  : (job.spec as { command?: string }).command}
+                              </div>
+                            </td>
+                            <td>
+                              <div className="mono">{job.schedule}</div>
+                              <div className="row-secondary">{job.timezone}</div>
+                            </td>
+                            <td className="tabular row-secondary">
+                              {job.next_run_at ? new Date(job.next_run_at).toLocaleString() : 'Paused'}
+                            </td>
+                            <td>
+                              <div className="mono">{job.overlap_policy}</div>
+                              <div className="row-secondary">
+                                {job.timeout_seconds}s · {job.max_retries} retries
+                                {job.target_labels && Object.keys(job.target_labels).length > 0
+                                  ? ` · remote(${Object.entries(job.target_labels)
+                                      .map(([k, v]) => `${k}=${v}`)
+                                      .join(',')})`
+                                  : ' · local'}
+                              </div>
+                              {upstreamNames.length > 0 && (
+                                <div className="row-secondary mono" style={{ marginTop: 4 }}>
+                                  <span className="dag-badge">dag:{job.trigger_condition ?? 'on_success'}</span>{' '}
+                                  after {upstreamNames.join(', ')}
+                                </div>
+                              )}
+                            </td>
+                            <td>
+                              <div className="actions-inline">
+                                <button
+                                  type="button"
+                                  className="btn-link"
+                                  onClick={() => void handleTrigger(job)}
+                                >
+                                  Run now
+                                </button>
+                                <button
+                                  type="button"
+                                  className="btn-link"
+                                  onClick={() => {
+                                    setRunsJobFilter(job.id)
+                                    setSelectedRunID(null)
+                                    setTab('runs')
+                                  }}
+                                >
+                                  Logs
+                                </button>
+                                <button
+                                  type="button"
+                                  className="btn-link"
+                                  onClick={() => {
+                                    setEditingJob(job)
+                                    setModalOpen(true)
+                                  }}
+                                >
+                                  Edit
+                                </button>
+                                <button
+                                  type="button"
+                                  className="btn-link danger"
+                                  onClick={() => void handleDeleteJob(job)}
+                                >
+                                  Delete
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                        )
+                      })
                     )}
                   </tbody>
                 </table>
@@ -456,55 +538,68 @@ export function App() {
           </div>
         )}
 
-        {tab === 'runs' && (
-          <RunsView
-            jobs={jobs}
-            runs={runs}
-            initialJobFilter={runsJobFilter}
-            selectedRunID={selectedRunID}
-            onSelectRun={setSelectedRunID}
-            onRefresh={loadWorkspace}
-          />
-        )}
+        <Suspense
+          fallback={
+            tab !== 'jobs' ? (
+              <div className="panel" style={{ padding: 24, color: 'var(--text-muted)' }}>
+                Loading view...
+              </div>
+            ) : null
+          }
+        >
+          {tab === 'runs' && (
+            <RunsView
+              jobs={jobs}
+              runs={runs}
+              initialJobFilter={runsJobFilter}
+              selectedRunID={selectedRunID}
+              onSelectRun={setSelectedRunID}
+              onRefresh={loadWorkspace}
+            />
+          )}
 
-        {tab === 'agents' && (
-          <AgentsView
-            agents={agents}
-            metrics={metrics}
-            grpcAddr={auth.grpc_addr ?? ''}
-            metricsEnabled={Boolean(auth.metrics_enabled)}
-            onRefresh={loadWorkspace}
-          />
-        )}
+          {tab === 'agents' && (
+            <AgentsView
+              agents={agents}
+              metrics={metrics}
+              grpcAddr={auth.grpc_addr ?? ''}
+              metricsEnabled={Boolean(auth.metrics_enabled)}
+              onRefresh={loadWorkspace}
+            />
+          )}
 
-        {tab === 'alerts' && (
-          <AlertsView
-            secretKeyConfigured={auth.secret_key_configured}
-            channels={channels}
-            events={events}
-            onRefresh={loadWorkspace}
-          />
-        )}
+          {tab === 'alerts' && (
+            <AlertsView
+              secretKeyConfigured={auth.secret_key_configured}
+              channels={channels}
+              events={events}
+              onRefresh={loadWorkspace}
+            />
+          )}
 
-        {tab === 'secrets' && (
-          <SecretsView
-            secretKeyConfigured={auth.secret_key_configured}
-            secrets={secrets}
-            onRefresh={loadWorkspace}
-          />
-        )}
+          {tab === 'secrets' && (
+            <SecretsView
+              secretKeyConfigured={auth.secret_key_configured}
+              secrets={secrets}
+              onRefresh={loadWorkspace}
+            />
+          )}
+        </Suspense>
       </main>
 
       {modalOpen && (
-        <JobModal
-          initialJob={editingJob}
-          shellEnabled={auth.shell_enabled}
-          channels={channels}
-          secrets={secrets}
-          agents={agents}
-          onClose={() => setModalOpen(false)}
-          onSaved={loadWorkspace}
-        />
+        <Suspense fallback={null}>
+          <JobModal
+            initialJob={editingJob}
+            jobs={modalJobs}
+            shellEnabled={auth.shell_enabled}
+            channels={channels}
+            secrets={secrets}
+            agents={agents}
+            onClose={() => setModalOpen(false)}
+            onSaved={loadWorkspace}
+          />
+        </Suspense>
       )}
     </div>
   )

@@ -82,6 +82,12 @@ func (s *PostgresStore) CreateJob(ctx context.Context, job model.Job) (model.Job
 	if job.TargetLabels == nil {
 		job.TargetLabels = map[string]string{}
 	}
+	if job.DependsOn == nil {
+		job.DependsOn = []uuid.UUID{}
+	}
+	if job.TriggerCondition == "" {
+		job.TriggerCondition = model.TriggerConditionOnSuccess
+	}
 	alertIDsJSON, err := marshalUUIDs(job.AlertChannelIDs)
 	if err != nil {
 		return model.Job{}, fmt.Errorf("marshal alert_channel_ids: %w", err)
@@ -90,17 +96,23 @@ func (s *PostgresStore) CreateJob(ctx context.Context, job model.Job) (model.Job
 	if err != nil {
 		return model.Job{}, fmt.Errorf("marshal target_labels: %w", err)
 	}
+	dependsOnJSON, err := marshalUUIDs(job.DependsOn)
+	if err != nil {
+		return model.Job{}, fmt.Errorf("marshal depends_on: %w", err)
+	}
 	err = s.pool.QueryRow(ctx, `
 		INSERT INTO jobs (
 			id, name, kind, schedule, timezone, overlap_policy,
 			timeout_seconds, max_retries, spec, enabled,
-			alert_channel_ids, alert_on_recovery, target_labels, next_run_at
-		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+			alert_channel_ids, alert_on_recovery, target_labels,
+			depends_on, trigger_condition, next_run_at
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
 		RETURNING created_at, updated_at
 	`,
 		job.ID, job.Name, job.Kind, job.Schedule, job.Timezone, job.OverlapPolicy,
 		job.TimeoutSeconds, job.MaxRetries, job.Spec, job.Enabled,
-		alertIDsJSON, job.AlertOnRecovery, targetLabelsJSON, job.NextRunAt,
+		alertIDsJSON, job.AlertOnRecovery, targetLabelsJSON,
+		dependsOnJSON, string(job.TriggerCondition), job.NextRunAt,
 	).Scan(&job.CreatedAt, &job.UpdatedAt)
 	if err != nil {
 		return model.Job{}, fmt.Errorf("insert job: %w", err)
@@ -115,6 +127,12 @@ func (s *PostgresStore) UpdateJob(ctx context.Context, job model.Job) (model.Job
 	if job.TargetLabels == nil {
 		job.TargetLabels = map[string]string{}
 	}
+	if job.DependsOn == nil {
+		job.DependsOn = []uuid.UUID{}
+	}
+	if job.TriggerCondition == "" {
+		job.TriggerCondition = model.TriggerConditionOnSuccess
+	}
 	alertIDsJSON, err := marshalUUIDs(job.AlertChannelIDs)
 	if err != nil {
 		return model.Job{}, fmt.Errorf("marshal alert_channel_ids: %w", err)
@@ -122,6 +140,10 @@ func (s *PostgresStore) UpdateJob(ctx context.Context, job model.Job) (model.Job
 	targetLabelsJSON, err := marshalLabels(job.TargetLabels)
 	if err != nil {
 		return model.Job{}, fmt.Errorf("marshal target_labels: %w", err)
+	}
+	dependsOnJSON, err := marshalUUIDs(job.DependsOn)
+	if err != nil {
+		return model.Job{}, fmt.Errorf("marshal depends_on: %w", err)
 	}
 	err = s.pool.QueryRow(ctx, `
 		UPDATE jobs
@@ -137,14 +159,17 @@ func (s *PostgresStore) UpdateJob(ctx context.Context, job model.Job) (model.Job
 		    alert_channel_ids = $11,
 		    alert_on_recovery = $12,
 		    target_labels = $13,
-		    next_run_at = $14,
+		    depends_on = $14,
+		    trigger_condition = $15,
+		    next_run_at = $16,
 		    updated_at = NOW()
 		WHERE id = $1
 		RETURNING created_at, updated_at
 	`,
 		job.ID, job.Name, job.Kind, job.Schedule, job.Timezone, job.OverlapPolicy,
 		job.TimeoutSeconds, job.MaxRetries, job.Spec, job.Enabled,
-		alertIDsJSON, job.AlertOnRecovery, targetLabelsJSON, job.NextRunAt,
+		alertIDsJSON, job.AlertOnRecovery, targetLabelsJSON,
+		dependsOnJSON, string(job.TriggerCondition), job.NextRunAt,
 	).Scan(&job.CreatedAt, &job.UpdatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return model.Job{}, ErrNotFound
@@ -157,18 +182,21 @@ func (s *PostgresStore) UpdateJob(ctx context.Context, job model.Job) (model.Job
 
 func (s *PostgresStore) GetJob(ctx context.Context, id uuid.UUID) (model.Job, error) {
 	var job model.Job
-	var alertIDsRaw, targetLabelsRaw []byte
+	var alertIDsRaw, targetLabelsRaw, dependsOnRaw []byte
+	var trigCond string
 	err := s.pool.QueryRow(ctx, `
 		SELECT id, name, kind, schedule, timezone, overlap_policy,
 		       timeout_seconds, max_retries, spec, enabled,
-		       alert_channel_ids, alert_on_recovery, target_labels, next_run_at,
+		       alert_channel_ids, alert_on_recovery, target_labels,
+		       depends_on, trigger_condition, next_run_at,
 		       created_at, updated_at
 		FROM jobs
 		WHERE id = $1
 	`, id).Scan(
 		&job.ID, &job.Name, &job.Kind, &job.Schedule, &job.Timezone, &job.OverlapPolicy,
 		&job.TimeoutSeconds, &job.MaxRetries, &job.Spec, &job.Enabled,
-		&alertIDsRaw, &job.AlertOnRecovery, &targetLabelsRaw, &job.NextRunAt,
+		&alertIDsRaw, &job.AlertOnRecovery, &targetLabelsRaw,
+		&dependsOnRaw, &trigCond, &job.NextRunAt,
 		&job.CreatedAt, &job.UpdatedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -183,6 +211,13 @@ func (s *PostgresStore) GetJob(ctx context.Context, id uuid.UUID) (model.Job, er
 	if job.TargetLabels, err = unmarshalLabels(targetLabelsRaw); err != nil {
 		return model.Job{}, fmt.Errorf("decode target_labels: %w", err)
 	}
+	if job.DependsOn, err = unmarshalUUIDs(dependsOnRaw); err != nil {
+		return model.Job{}, fmt.Errorf("decode depends_on: %w", err)
+	}
+	job.TriggerCondition = model.TriggerCondition(trigCond)
+	if job.TriggerCondition == "" {
+		job.TriggerCondition = model.TriggerConditionOnSuccess
+	}
 	return job, nil
 }
 
@@ -190,7 +225,8 @@ func (s *PostgresStore) ListJobs(ctx context.Context) ([]model.Job, error) {
 	rows, err := s.pool.Query(ctx, `
 		SELECT id, name, kind, schedule, timezone, overlap_policy,
 		       timeout_seconds, max_retries, spec, enabled,
-		       alert_channel_ids, alert_on_recovery, target_labels, next_run_at,
+		       alert_channel_ids, alert_on_recovery, target_labels,
+		       depends_on, trigger_condition, next_run_at,
 		       created_at, updated_at
 		FROM jobs
 		ORDER BY created_at DESC
@@ -200,23 +236,56 @@ func (s *PostgresStore) ListJobs(ctx context.Context) ([]model.Job, error) {
 	}
 	defer rows.Close()
 
+	return scanJobs(rows)
+}
+
+func (s *PostgresStore) ListDownstreamJobs(ctx context.Context, upstreamJobID uuid.UUID) ([]model.Job, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT id, name, kind, schedule, timezone, overlap_policy,
+		       timeout_seconds, max_retries, spec, enabled,
+		       alert_channel_ids, alert_on_recovery, target_labels,
+		       depends_on, trigger_condition, next_run_at,
+		       created_at, updated_at
+		FROM jobs
+		WHERE depends_on @> jsonb_build_array($1::text)
+		ORDER BY created_at ASC
+	`, upstreamJobID.String())
+	if err != nil {
+		return nil, fmt.Errorf("list downstream jobs: %w", err)
+	}
+	defer rows.Close()
+
+	return scanJobs(rows)
+}
+
+func scanJobs(rows pgx.Rows) ([]model.Job, error) {
 	var jobs []model.Job
 	for rows.Next() {
 		var job model.Job
-		var alertIDsRaw, targetLabelsRaw []byte
+		var alertIDsRaw, targetLabelsRaw, dependsOnRaw []byte
+		var trigCond string
 		if err := rows.Scan(
 			&job.ID, &job.Name, &job.Kind, &job.Schedule, &job.Timezone, &job.OverlapPolicy,
 			&job.TimeoutSeconds, &job.MaxRetries, &job.Spec, &job.Enabled,
-			&alertIDsRaw, &job.AlertOnRecovery, &targetLabelsRaw, &job.NextRunAt,
+			&alertIDsRaw, &job.AlertOnRecovery, &targetLabelsRaw,
+			&dependsOnRaw, &trigCond, &job.NextRunAt,
 			&job.CreatedAt, &job.UpdatedAt,
 		); err != nil {
 			return nil, fmt.Errorf("scan job: %w", err)
 		}
+		var err error
 		if job.AlertChannelIDs, err = unmarshalUUIDs(alertIDsRaw); err != nil {
 			return nil, fmt.Errorf("decode alert_channel_ids: %w", err)
 		}
 		if job.TargetLabels, err = unmarshalLabels(targetLabelsRaw); err != nil {
 			return nil, fmt.Errorf("decode target_labels: %w", err)
+		}
+		if job.DependsOn, err = unmarshalUUIDs(dependsOnRaw); err != nil {
+			return nil, fmt.Errorf("decode depends_on: %w", err)
+		}
+		job.TriggerCondition = model.TriggerCondition(trigCond)
+		if job.TriggerCondition == "" {
+			job.TriggerCondition = model.TriggerConditionOnSuccess
 		}
 		jobs = append(jobs, job)
 	}
@@ -224,21 +293,40 @@ func (s *PostgresStore) ListJobs(ctx context.Context) ([]model.Job, error) {
 }
 
 func (s *PostgresStore) DeleteJob(ctx context.Context, id uuid.UUID) error {
-	tag, err := s.pool.Exec(ctx, `DELETE FROM jobs WHERE id = $1`, id)
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin delete job: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if _, err := tx.Exec(ctx, `
+		UPDATE jobs
+		SET depends_on = COALESCE(
+			(SELECT jsonb_agg(elem) FROM jsonb_array_elements(depends_on) elem WHERE elem <> to_jsonb($1::text)),
+			'[]'::jsonb
+		),
+		updated_at = NOW()
+		WHERE depends_on @> jsonb_build_array($1::text)
+	`, id.String()); err != nil {
+		return fmt.Errorf("prune downstream depends_on: %w", err)
+	}
+
+	tag, err := tx.Exec(ctx, `DELETE FROM jobs WHERE id = $1`, id)
 	if err != nil {
 		return fmt.Errorf("delete job: %w", err)
 	}
 	if tag.RowsAffected() == 0 {
 		return ErrNotFound
 	}
-	return nil
+	return tx.Commit(ctx)
 }
 
 func (s *PostgresStore) ListDueJobs(ctx context.Context, now time.Time, limit int) ([]model.Job, error) {
 	rows, err := s.pool.Query(ctx, `
 		SELECT id, name, kind, schedule, timezone, overlap_policy,
 		       timeout_seconds, max_retries, spec, enabled,
-		       alert_channel_ids, alert_on_recovery, target_labels, next_run_at,
+		       alert_channel_ids, alert_on_recovery, target_labels,
+		       depends_on, trigger_condition, next_run_at,
 		       created_at, updated_at
 		FROM jobs
 		WHERE enabled = TRUE AND next_run_at IS NOT NULL AND next_run_at <= $1
@@ -250,27 +338,7 @@ func (s *PostgresStore) ListDueJobs(ctx context.Context, now time.Time, limit in
 	}
 	defer rows.Close()
 
-	var jobs []model.Job
-	for rows.Next() {
-		var job model.Job
-		var alertIDsRaw, targetLabelsRaw []byte
-		if err := rows.Scan(
-			&job.ID, &job.Name, &job.Kind, &job.Schedule, &job.Timezone, &job.OverlapPolicy,
-			&job.TimeoutSeconds, &job.MaxRetries, &job.Spec, &job.Enabled,
-			&alertIDsRaw, &job.AlertOnRecovery, &targetLabelsRaw, &job.NextRunAt,
-			&job.CreatedAt, &job.UpdatedAt,
-		); err != nil {
-			return nil, fmt.Errorf("scan due job: %w", err)
-		}
-		if job.AlertChannelIDs, err = unmarshalUUIDs(alertIDsRaw); err != nil {
-			return nil, fmt.Errorf("decode alert_channel_ids: %w", err)
-		}
-		if job.TargetLabels, err = unmarshalLabels(targetLabelsRaw); err != nil {
-			return nil, fmt.Errorf("decode target_labels: %w", err)
-		}
-		jobs = append(jobs, job)
-	}
-	return jobs, rows.Err()
+	return scanJobs(rows)
 }
 
 func (s *PostgresStore) UpdateJobNextRun(ctx context.Context, jobID uuid.UUID, prevNextRun, newNextRun time.Time) (bool, error) {
@@ -334,13 +402,13 @@ func (s *PostgresStore) CreateRun(ctx context.Context, run model.JobRun) (model.
 	}
 	err := s.pool.QueryRow(ctx, `
 		INSERT INTO job_runs (
-			id, job_id, trigger_type, scheduled_at, status, attempt
-		) VALUES ($1,$2,$3,$4,$5,$6)
+			id, job_id, parent_run_id, trigger_type, scheduled_at, status, attempt
+		) VALUES ($1,$2,$3,$4,$5,$6,$7)
 		ON CONFLICT (job_id, scheduled_at) WHERE trigger_type = 'schedule'
 		DO NOTHING
 		RETURNING created_at
 	`,
-		run.ID, run.JobID, run.TriggerType, run.ScheduledAt, run.Status, run.Attempt,
+		run.ID, run.JobID, run.ParentRunID, run.TriggerType, run.ScheduledAt, run.Status, run.Attempt,
 	).Scan(&run.CreatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return model.JobRun{}, false, nil
@@ -374,7 +442,7 @@ func (s *PostgresStore) ClaimPendingRuns(ctx context.Context, workerID string, n
 		    started_at = COALESCE(r.started_at, $2)
 		FROM next_runs
 		WHERE r.id = next_runs.id
-		RETURNING r.id, r.job_id, r.trigger_type, r.scheduled_at, r.status,
+		RETURNING r.id, r.job_id, r.parent_run_id, r.trigger_type, r.scheduled_at, r.status,
 		          r.attempt, COALESCE(r.worker_id, ''), r.lease_until, r.exit_code,
 		          COALESCE(r.error_message, ''), r.started_at, r.finished_at, r.created_at
 	`, workerID, now, leaseUntil, limit)
@@ -387,7 +455,7 @@ func (s *PostgresStore) ClaimPendingRuns(ctx context.Context, workerID string, n
 	for rows.Next() {
 		var run model.JobRun
 		if err := rows.Scan(
-			&run.ID, &run.JobID, &run.TriggerType, &run.ScheduledAt, &run.Status,
+			&run.ID, &run.JobID, &run.ParentRunID, &run.TriggerType, &run.ScheduledAt, &run.Status,
 			&run.Attempt, &run.WorkerID, &run.LeaseUntil, &run.ExitCode,
 			&run.ErrorMessage, &run.StartedAt, &run.FinishedAt, &run.CreatedAt,
 		); err != nil {
@@ -438,7 +506,7 @@ func (s *PostgresStore) ClaimPendingRunsForAgent(
 		    started_at = COALESCE(r.started_at, $2)
 		FROM next_runs
 		WHERE r.id = next_runs.id
-		RETURNING r.id, r.job_id, r.trigger_type, r.scheduled_at, r.status,
+		RETURNING r.id, r.job_id, r.parent_run_id, r.trigger_type, r.scheduled_at, r.status,
 		          r.attempt, COALESCE(r.worker_id, ''), r.lease_until, r.exit_code,
 		          COALESCE(r.error_message, ''), r.started_at, r.finished_at, r.created_at
 	`, workerID, now, leaseUntil, limit, labelsJSON, shellEnabled)
@@ -451,7 +519,7 @@ func (s *PostgresStore) ClaimPendingRunsForAgent(
 	for rows.Next() {
 		var run model.JobRun
 		if err := rows.Scan(
-			&run.ID, &run.JobID, &run.TriggerType, &run.ScheduledAt, &run.Status,
+			&run.ID, &run.JobID, &run.ParentRunID, &run.TriggerType, &run.ScheduledAt, &run.Status,
 			&run.Attempt, &run.WorkerID, &run.LeaseUntil, &run.ExitCode,
 			&run.ErrorMessage, &run.StartedAt, &run.FinishedAt, &run.CreatedAt,
 		); err != nil {
@@ -527,14 +595,14 @@ func (s *PostgresStore) ReapExpiredLeases(ctx context.Context, now time.Time) (i
 func (s *PostgresStore) GetRun(ctx context.Context, runID uuid.UUID) (model.JobRun, error) {
 	var run model.JobRun
 	err := s.pool.QueryRow(ctx, `
-		SELECT r.id, r.job_id, COALESCE(j.name, ''), r.trigger_type, r.scheduled_at, r.status,
+		SELECT r.id, r.job_id, COALESCE(j.name, ''), r.parent_run_id, r.trigger_type, r.scheduled_at, r.status,
 		       r.attempt, COALESCE(r.worker_id, ''), r.lease_until, r.exit_code,
 		       COALESCE(r.error_message, ''), r.started_at, r.finished_at, r.created_at
 		FROM job_runs r
 		LEFT JOIN jobs j ON j.id = r.job_id
 		WHERE r.id = $1
 	`, runID).Scan(
-		&run.ID, &run.JobID, &run.JobName, &run.TriggerType, &run.ScheduledAt, &run.Status,
+		&run.ID, &run.JobID, &run.JobName, &run.ParentRunID, &run.TriggerType, &run.ScheduledAt, &run.Status,
 		&run.Attempt, &run.WorkerID, &run.LeaseUntil, &run.ExitCode,
 		&run.ErrorMessage, &run.StartedAt, &run.FinishedAt, &run.CreatedAt,
 	)
@@ -550,7 +618,7 @@ func (s *PostgresStore) GetRun(ctx context.Context, runID uuid.UUID) (model.JobR
 func (s *PostgresStore) GetPreviousTerminalRun(ctx context.Context, jobID, excludeRunID uuid.UUID) (model.JobRun, error) {
 	var run model.JobRun
 	err := s.pool.QueryRow(ctx, `
-		SELECT r.id, r.job_id, COALESCE(j.name, ''), r.trigger_type, r.scheduled_at, r.status,
+		SELECT r.id, r.job_id, COALESCE(j.name, ''), r.parent_run_id, r.trigger_type, r.scheduled_at, r.status,
 		       r.attempt, COALESCE(r.worker_id, ''), r.lease_until, r.exit_code,
 		       COALESCE(r.error_message, ''), r.started_at, r.finished_at, r.created_at
 		FROM job_runs r
@@ -559,7 +627,7 @@ func (s *PostgresStore) GetPreviousTerminalRun(ctx context.Context, jobID, exclu
 		ORDER BY COALESCE(r.finished_at, r.created_at) DESC
 		LIMIT 1
 	`, jobID, excludeRunID).Scan(
-		&run.ID, &run.JobID, &run.JobName, &run.TriggerType, &run.ScheduledAt, &run.Status,
+		&run.ID, &run.JobID, &run.JobName, &run.ParentRunID, &run.TriggerType, &run.ScheduledAt, &run.Status,
 		&run.Attempt, &run.WorkerID, &run.LeaseUntil, &run.ExitCode,
 		&run.ErrorMessage, &run.StartedAt, &run.FinishedAt, &run.CreatedAt,
 	)
@@ -577,7 +645,7 @@ func (s *PostgresStore) ListJobRuns(ctx context.Context, jobID uuid.UUID, limit 
 		limit = 50
 	}
 	rows, err := s.pool.Query(ctx, `
-		SELECT r.id, r.job_id, COALESCE(j.name, ''), r.trigger_type, r.scheduled_at, r.status,
+		SELECT r.id, r.job_id, COALESCE(j.name, ''), r.parent_run_id, r.trigger_type, r.scheduled_at, r.status,
 		       r.attempt, COALESCE(r.worker_id, ''), r.lease_until, r.exit_code,
 		       COALESCE(r.error_message, ''), r.started_at, r.finished_at, r.created_at
 		FROM job_runs r
@@ -595,7 +663,7 @@ func (s *PostgresStore) ListJobRuns(ctx context.Context, jobID uuid.UUID, limit 
 	for rows.Next() {
 		var run model.JobRun
 		if err := rows.Scan(
-			&run.ID, &run.JobID, &run.JobName, &run.TriggerType, &run.ScheduledAt, &run.Status,
+			&run.ID, &run.JobID, &run.JobName, &run.ParentRunID, &run.TriggerType, &run.ScheduledAt, &run.Status,
 			&run.Attempt, &run.WorkerID, &run.LeaseUntil, &run.ExitCode,
 			&run.ErrorMessage, &run.StartedAt, &run.FinishedAt, &run.CreatedAt,
 		); err != nil {
@@ -611,7 +679,7 @@ func (s *PostgresStore) ListRecentRuns(ctx context.Context, limit int) ([]model.
 		limit = 60
 	}
 	rows, err := s.pool.Query(ctx, `
-		SELECT r.id, r.job_id, COALESCE(j.name, ''), r.trigger_type, r.scheduled_at, r.status,
+		SELECT r.id, r.job_id, COALESCE(j.name, ''), r.parent_run_id, r.trigger_type, r.scheduled_at, r.status,
 		       r.attempt, COALESCE(r.worker_id, ''), r.lease_until, r.exit_code,
 		       COALESCE(r.error_message, ''), r.started_at, r.finished_at, r.created_at
 		FROM job_runs r
@@ -628,7 +696,7 @@ func (s *PostgresStore) ListRecentRuns(ctx context.Context, limit int) ([]model.
 	for rows.Next() {
 		var run model.JobRun
 		if err := rows.Scan(
-			&run.ID, &run.JobID, &run.JobName, &run.TriggerType, &run.ScheduledAt, &run.Status,
+			&run.ID, &run.JobID, &run.JobName, &run.ParentRunID, &run.TriggerType, &run.ScheduledAt, &run.Status,
 			&run.Attempt, &run.WorkerID, &run.LeaseUntil, &run.ExitCode,
 			&run.ErrorMessage, &run.StartedAt, &run.FinishedAt, &run.CreatedAt,
 		); err != nil {

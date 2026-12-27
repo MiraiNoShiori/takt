@@ -1,5 +1,6 @@
 export type JobKind = 'http_probe' | 'shell'
 export type OverlapPolicy = 'skip' | 'queue' | 'replace'
+export type TriggerCondition = 'on_success' | 'on_failure' | 'always'
 export type RunStatus =
   | 'pending'
   | 'running'
@@ -41,6 +42,8 @@ export interface Job {
   alert_channel_ids: string[]
   alert_on_recovery: boolean
   target_labels?: Record<string, string>
+  depends_on?: string[]
+  trigger_condition?: TriggerCondition
   next_run_at?: string
   created_at: string
   updated_at: string
@@ -59,13 +62,28 @@ export interface JobInput {
   alert_channel_ids: string[]
   alert_on_recovery: boolean
   target_labels?: Record<string, string>
+  depends_on?: string[]
+  trigger_condition?: TriggerCondition
+}
+
+export interface JobDAGResponse {
+  job: Job
+  upstream: Job[]
+  downstream: Job[]
+}
+
+export interface JobListFilter {
+  q?: string
+  kind?: JobKind | ''
+  enabled?: 'true' | 'false' | ''
 }
 
 export interface JobRun {
   id: string
   job_id: string
   job_name?: string
-  trigger_type: 'schedule' | 'manual'
+  trigger_type: 'schedule' | 'manual' | 'dag'
+  parent_run_id?: string | null
   scheduled_at: string
   status: RunStatus
   attempt: number

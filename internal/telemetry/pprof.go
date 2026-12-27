@@ -3,22 +3,21 @@ package telemetry
 import (
 	"net/http"
 	"net/http/pprof"
-
-	"github.com/go-chi/chi/v5"
 )
 
-// MountPprof registers Go runtime profiling endpoints under /debug/pprof.
+// MountPprof registers Go runtime profiling endpoints under /debug/pprof on a stdlib ServeMux.
 // Callers should only invoke this when TAKT_ENABLE_PPROF=true and wrap with auth middleware when enabled.
-func MountPprof(r chi.Router) {
-	r.Route("/debug/pprof", func(r chi.Router) {
-		r.Get("/", pprof.Index)
-		r.Get("/cmdline", pprof.Cmdline)
-		r.Get("/profile", pprof.Profile)
-		r.Get("/symbol", pprof.Symbol)
-		r.Post("/symbol", pprof.Symbol)
-		r.Get("/trace", pprof.Trace)
-		r.Handle("/{name}", http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-			pprof.Handler(chi.URLParam(req, "name")).ServeHTTP(w, req)
-		}))
-	})
+func MountPprof(mux *http.ServeMux, wrap func(http.Handler) http.Handler) {
+	if wrap == nil {
+		wrap = func(h http.Handler) http.Handler { return h }
+	}
+	mux.Handle("GET /debug/pprof/{$}", wrap(http.HandlerFunc(pprof.Index)))
+	mux.Handle("GET /debug/pprof/cmdline", wrap(http.HandlerFunc(pprof.Cmdline)))
+	mux.Handle("GET /debug/pprof/profile", wrap(http.HandlerFunc(pprof.Profile)))
+	mux.Handle("GET /debug/pprof/symbol", wrap(http.HandlerFunc(pprof.Symbol)))
+	mux.Handle("POST /debug/pprof/symbol", wrap(http.HandlerFunc(pprof.Symbol)))
+	mux.Handle("GET /debug/pprof/trace", wrap(http.HandlerFunc(pprof.Trace)))
+	mux.Handle("GET /debug/pprof/{name}", wrap(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		pprof.Handler(req.PathValue("name")).ServeHTTP(w, req)
+	})))
 }

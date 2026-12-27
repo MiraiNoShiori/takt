@@ -33,7 +33,7 @@ type Config struct {
 	RedisPassword   string
 	RedisDB         int
 
-	// M3 distributed gRPC agent and observability settings.
+	// M3/M4 distributed agent transport and observability settings.
 	GRPCAddr       string
 	AgentToken     string
 	EnablePprof    bool
@@ -82,7 +82,7 @@ func Load() (Config, error) {
 		RedisAddr:          envString("TAKT_REDIS_ADDR", ""),
 		RedisPassword:      envString("TAKT_REDIS_PASSWORD", ""),
 		RedisDB:            0,
-		GRPCAddr:           envStringRaw("TAKT_GRPC_ADDR", ":9090"),
+		GRPCAddr:           envStringRawFallback("TAKT_GRPC_ADDR", "TAKT_AGENT_LISTEN_ADDR", ":9090"),
 		AgentToken:         envString("TAKT_AGENT_TOKEN", ""),
 		EnablePprof:        false, // Security default: pprof disabled unless explicitly enabled.
 		MetricsEnabled:     true,
@@ -263,7 +263,24 @@ func ParseLabels(raw string) map[string]string {
 	return out
 }
 
-// envStringRaw allows explicitly setting an env var to empty or "disabled" to turn off an optional listener.
+// envStringRawFallback resolves the primary env var first, falling back to an alias env var, then fallback.
+func envStringRawFallback(primary, alias, fallback string) string {
+	if _, ok := os.LookupEnv(primary); ok {
+		return envStringRaw(primary, fallback)
+	}
+	if _, ok := os.LookupEnv(alias); ok {
+		return envStringRaw(alias, fallback)
+	}
+	return fallback
+}
+
+// IsLocalDatabaseURL reports whether dsn targets an embedded WAL/memory store instead of PostgreSQL.
+func IsLocalDatabaseURL(dsn string) bool {
+	lower := strings.ToLower(strings.TrimSpace(dsn))
+	return strings.HasPrefix(lower, "local://") ||
+		strings.HasPrefix(lower, "file://") ||
+		strings.HasPrefix(lower, "memory://")
+}
 func envStringRaw(key, fallback string) string {
 	v, ok := os.LookupEnv(key)
 	if !ok {

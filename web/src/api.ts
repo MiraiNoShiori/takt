@@ -1,3 +1,4 @@
+import { buildJobsQueryString } from './lib/dag.ts'
 import type {
   AgentNode,
   AlertChannel,
@@ -7,11 +8,13 @@ import type {
   AuthState,
   CronPreviewResult,
   Job,
+  JobDAGResponse,
   JobInput,
+  JobListFilter,
   JobRun,
   MetricsSummary,
   SecretItem,
-} from './types'
+} from './types.ts'
 
 export class APIError extends Error {
   status: number
@@ -70,7 +73,9 @@ export const api = {
       body: JSON.stringify({ schedule, timezone, count }),
     }),
 
-  listJobs: async () => (await request<{ items: Job[] }>('/api/v1/jobs')).items,
+  listJobs: async (filter?: JobListFilter) =>
+    (await request<{ items: Job[] }>(`/api/v1/jobs${buildJobsQueryString(filter)}`)).items,
+  getJobDAG: (id: string) => request<JobDAGResponse>(`/api/v1/jobs/${id}/dag`),
   createJob: (input: JobInput) =>
     request<Job>('/api/v1/jobs', {
       method: 'POST',

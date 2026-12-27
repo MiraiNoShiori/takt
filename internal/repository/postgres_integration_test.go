@@ -593,17 +593,15 @@ func TestPostgres_M3RemoteGRPCAgentRoutingAndFailover(t *testing.T) {
 	})
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		t.Fatalf("listen grpc: %v", err)
+		t.Fatalf("listen agent transport: %v", err)
 	}
-	grpcSrv := agent.NewGRPCServer(hub)
-	go func() { _ = grpcSrv.Serve(lis) }()
-	defer func() {
-		grpcSrv.Stop()
-		_ = lis.Close()
-	}()
-
 	hubCtx, cancelHub := context.WithCancel(ctx)
 	defer cancelHub()
+	go func() { _ = hub.Serve(hubCtx, lis) }()
+	defer func() {
+		cancelHub()
+		_ = lis.Close()
+	}()
 	go hub.Run(hubCtx)
 
 	// Verify local ClaimPendingRuns ignores remote-labeled jobs.

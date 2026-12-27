@@ -1,11 +1,15 @@
 package api
 
 import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"net"
 	"net/http"
 	"path"
 	"strconv"
@@ -18,25 +22,28 @@ import (
 	"github.com/MiraiNoShiori/takt/internal/security"
 	"github.com/MiraiNoShiori/takt/internal/service"
 	"github.com/MiraiNoShiori/takt/internal/telemetry"
-	"github.com/go-chi/chi/v5"
-	"github.com/go-chi/chi/v5/middleware"
 	"github.com/google/uuid"
 )
+
+type requestIDKey struct{}
 
 type RouterOptions struct {
 	Auth          *security.Authenticator
 	WebFS         fs.FS
+	StaticHandler http.Handler
 	Metrics       *telemetry.Metrics
 	EnableMetrics bool
 	EnablePprof   bool
 }
 
 type Server struct {
-	svc     *service.Service
-	auth    *security.Authenticator
-	webFS   fs.FS
-	metrics *telemetry.Metrics
-	router  chi.Router
+	svc           *service.Service
+	auth          *security.Authenticator
+	webFS         fs.FS
+	staticHandler http.Handler
+	metrics       *telemetry.Metrics
+	enablePprof   bool
+	router        http.Handler
 }
 
 func NewRouter(svc *service.Service, opts ...RouterOptions) http.Handler {
@@ -45,77 +52,77 @@ func NewRouter(svc *service.Service, opts ...RouterOptions) http.Handler {
 		opt = opts[0]
 	}
 	s := &Server{
-		svc:     svc,
-		auth:    opt.Auth,
-		webFS:   opt.WebFS,
-		metrics: opt.Metrics,
+		svc:           svc,
+		auth:          opt.Auth,
+		webFS:         opt.WebFS,
+		staticHandler: opt.StaticHandler,
+		metrics:       opt.Metrics,
+		enablePprof:   opt.EnablePprof,
 	}
-	r := chi.NewRouter()
-	r.Use(middleware.RequestID)
-	r.Use(middleware.RealIP)
-	r.Use(middleware.Recoverer)
-	r.Use(telemetry.HTTPMiddleware(s.metrics))
 
-	r.Get("/healthz", s.handleHealth)
+	mux := http.NewServeMux()
+	withAuth := func(h http.Handler) http.Handler {
+		if s.auth != nil && s.auth.Enabled() {
+			return s.auth.Middleware(h)
+		}
+		return h
+	}
+	withAuthFunc := func(fn http.HandlerFunc) http.Handler {
+		return withAuth(fn)
+	}
+
+	mux.HandleFunc("GET /healthz", s.handleHealth)
 	if opt.EnableMetrics && s.metrics != nil {
-		r.Get("/metrics", s.metrics.Handler())
+		mux.HandleFunc("GET /metrics", s.metrics.Handler())
 	}
 	if opt.EnablePprof {
-		r.Group(func(r chi.Router) {
-			if s.auth != nil && s.auth.Enabled() {
-				r.Use(s.auth.Middleware)
-			}
-			telemetry.MountPprof(r)
-		})
+		telemetry.MountPprof(mux, withAuth)
 	}
 
-	r.Route("/api/v1", func(r chi.Router) {
-		r.Get("/auth/me", s.handleAuthMe)
-		r.Post("/auth/login", s.handleAuthLogin)
-		r.Post("/auth/logout", s.handleAuthLogout)
+	mux.HandleFunc("GET /api/v1/auth/me", s.handleAuthMe)
+	mux.HandleFunc("POST /api/v1/auth/login", s.handleAuthLogin)
+	mux.HandleFunc("POST /api/v1/auth/logout", s.handleAuthLogout)
 
-		r.Group(func(r chi.Router) {
-			if s.auth != nil && s.auth.Enabled() {
-				r.Use(s.auth.Middleware)
-			}
+	mux.Handle("POST /api/v1/cron/preview", withAuthFunc(s.handleCronPreview))
 
-			r.Post("/cron/preview", s.handleCronPreview)
+	mux.Handle("POST /api/v1/jobs", withAuthFunc(s.handleCreateJob))
+	mux.Handle("GET /api/v1/jobs", withAuthFunc(s.handleListJobs))
+	mux.Handle("GET /api/v1/jobs/{id}", withAuthFunc(s.handleGetJob))
+	mux.Handle("PUT /api/v1/jobs/{id}", withAuthFunc(s.handleUpdateJob))
+	mux.Handle("DELETE /api/v1/jobs/{id}", withAuthFunc(s.handleDeleteJob))
+	mux.Handle("POST /api/v1/jobs/{id}/trigger", withAuthFunc(s.handleTriggerJob))
+	mux.Handle("GET /api/v1/jobs/{id}/runs", withAuthFunc(s.handleListJobRuns))
+	mux.Handle("GET /api/v1/jobs/{id}/dag", withAuthFunc(s.handleGetJobDAG))
 
-			r.Post("/jobs", s.handleCreateJob)
-			r.Get("/jobs", s.handleListJobs)
-			r.Get("/jobs/{id}", s.handleGetJob)
-			r.Put("/jobs/{id}", s.handleUpdateJob)
-			r.Delete("/jobs/{id}", s.handleDeleteJob)
-			r.Post("/jobs/{id}/trigger", s.handleTriggerJob)
-			r.Get("/jobs/{id}/runs", s.handleListJobRuns)
+	mux.Handle("GET /api/v1/runs", withAuthFunc(s.handleListRecentRuns))
+	mux.Handle("GET /api/v1/runs/{id}", withAuthFunc(s.handleGetRun))
+	mux.Handle("POST /api/v1/runs/{id}/cancel", withAuthFunc(s.handleCancelRun))
+	mux.Handle("GET /api/v1/runs/{id}/logs", withAuthFunc(s.handleListRunLogs))
+	mux.Handle("GET /api/v1/runs/{id}/logs/stream", withAuthFunc(s.handleStreamRunLogs))
 
-			r.Get("/runs", s.handleListRecentRuns)
-			r.Get("/runs/{id}", s.handleGetRun)
-			r.Post("/runs/{id}/cancel", s.handleCancelRun)
-			r.Get("/runs/{id}/logs", s.handleListRunLogs)
-			r.Get("/runs/{id}/logs/stream", s.handleStreamRunLogs)
+	mux.Handle("GET /api/v1/secrets", withAuthFunc(s.handleListSecrets))
+	mux.Handle("POST /api/v1/secrets", withAuthFunc(s.handleUpsertSecret))
+	mux.Handle("DELETE /api/v1/secrets/{id}", withAuthFunc(s.handleDeleteSecret))
 
-			r.Get("/secrets", s.handleListSecrets)
-			r.Post("/secrets", s.handleUpsertSecret)
-			r.Delete("/secrets/{id}", s.handleDeleteSecret)
+	mux.Handle("GET /api/v1/alert-channels", withAuthFunc(s.handleListAlertChannels))
+	mux.Handle("POST /api/v1/alert-channels", withAuthFunc(s.handleCreateAlertChannel))
+	mux.Handle("DELETE /api/v1/alert-channels/{id}", withAuthFunc(s.handleDeleteAlertChannel))
+	mux.Handle("POST /api/v1/alert-channels/{id}/test", withAuthFunc(s.handleTestAlertChannel))
+	mux.Handle("GET /api/v1/alert-events", withAuthFunc(s.handleListAlertEvents))
 
-			r.Get("/alert-channels", s.handleListAlertChannels)
-			r.Post("/alert-channels", s.handleCreateAlertChannel)
-			r.Delete("/alert-channels/{id}", s.handleDeleteAlertChannel)
-			r.Post("/alert-channels/{id}/test", s.handleTestAlertChannel)
-			r.Get("/alert-events", s.handleListAlertEvents)
+	mux.Handle("GET /api/v1/agents", withAuthFunc(s.handleListAgents))
+	mux.Handle("GET /api/v1/metrics/summary", withAuthFunc(s.handleMetricsSummary))
 
-			r.Get("/agents", s.handleListAgents)
-			r.Get("/metrics/summary", s.handleMetricsSummary)
-		})
-	})
+	mux.HandleFunc("/", s.handleFallback)
 
-	if s.webFS != nil {
-		r.NotFound(s.handleSPA)
-	}
+	var handler http.Handler = mux
+	handler = telemetry.HTTPMiddleware(s.metrics)(handler)
+	handler = recovererMiddleware(handler)
+	handler = realIPMiddleware(handler)
+	handler = requestIDMiddleware(handler)
 
-	s.router = r
-	return r
+	s.router = handler
+	return handler
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
@@ -253,7 +260,23 @@ func (s *Server) handleUpdateJob(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleListJobs(w http.ResponseWriter, r *http.Request) {
-	jobs, err := s.svc.ListJobs(r.Context())
+	q := r.URL.Query().Get("q")
+	kind := r.URL.Query().Get("kind")
+	var enabledPtr *bool
+	if rawEnabled := strings.TrimSpace(r.URL.Query().Get("enabled")); rawEnabled != "" {
+		parsed, err := strconv.ParseBool(rawEnabled)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("invalid enabled filter %q", rawEnabled))
+			return
+		}
+		enabledPtr = &parsed
+	}
+
+	jobs, err := s.svc.ListJobsFiltered(r.Context(), service.JobFilter{
+		Query:   q,
+		Kind:    kind,
+		Enabled: enabledPtr,
+	})
 	if err != nil {
 		writeServiceError(w, err)
 		return
@@ -262,6 +285,20 @@ func (s *Server) handleListJobs(w http.ResponseWriter, r *http.Request) {
 		jobs = []model.Job{}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": jobs})
+}
+
+func (s *Server) handleGetJobDAG(w http.ResponseWriter, r *http.Request) {
+	id, err := parseUUIDParam(r, "id")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	dag, err := s.svc.GetJobDAG(r.Context(), id)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, dag)
 }
 
 func (s *Server) handleGetJob(w http.ResponseWriter, r *http.Request) {
@@ -603,6 +640,30 @@ func (s *Server) handleMetricsSummary(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.svc.MetricsSnapshot())
 }
 
+func (s *Server) handleFallback(w http.ResponseWriter, r *http.Request) {
+	if strings.HasPrefix(r.URL.Path, "/api/") {
+		writeError(w, http.StatusNotFound, "endpoint not found")
+		return
+	}
+	if !s.enablePprof && (r.URL.Path == "/debug/pprof" || strings.HasPrefix(r.URL.Path, "/debug/pprof/")) {
+		writeError(w, http.StatusNotFound, "pprof disabled")
+		return
+	}
+	if s.staticHandler != nil {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		s.staticHandler.ServeHTTP(w, r)
+		return
+	}
+	if s.webFS != nil {
+		s.handleSPA(w, r)
+		return
+	}
+	writeError(w, http.StatusNotFound, "not found")
+}
+
 func (s *Server) handleSPA(w http.ResponseWriter, r *http.Request) {
 	if strings.HasPrefix(r.URL.Path, "/api/") {
 		writeError(w, http.StatusNotFound, "endpoint not found")
@@ -643,12 +704,81 @@ func (s *Server) handleSPA(w http.ResponseWriter, r *http.Request) {
 }
 
 func parseUUIDParam(r *http.Request, name string) (uuid.UUID, error) {
-	raw := chi.URLParam(r, name)
+	raw := r.PathValue(name)
 	id, err := uuid.Parse(raw)
 	if err != nil {
 		return uuid.Nil, fmt.Errorf("invalid uuid %q", raw)
 	}
 	return id, nil
+}
+
+type trackingResponseWriter struct {
+	http.ResponseWriter
+	wroteHeader bool
+}
+
+func (w *trackingResponseWriter) WriteHeader(code int) {
+	w.wroteHeader = true
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *trackingResponseWriter) Write(p []byte) (int, error) {
+	w.wroteHeader = true
+	return w.ResponseWriter.Write(p)
+}
+
+func (w *trackingResponseWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
+func (w *trackingResponseWriter) Flush() {
+	if f, ok := w.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func requestIDMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reqID := strings.TrimSpace(r.Header.Get("X-Request-ID"))
+		if reqID == "" {
+			var buf [8]byte
+			_, _ = rand.Read(buf[:])
+			reqID = hex.EncodeToString(buf[:])
+		}
+		w.Header().Set("X-Request-ID", reqID)
+		ctx := context.WithValue(r.Context(), requestIDKey{}, reqID)
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
+func realIPMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
+			first, _, _ := strings.Cut(xff, ",")
+			if ip := net.ParseIP(strings.TrimSpace(first)); ip != nil {
+				r.RemoteAddr = ip.String()
+			}
+		} else if xrip := strings.TrimSpace(r.Header.Get("X-Real-IP")); xrip != "" {
+			if ip := net.ParseIP(xrip); ip != nil {
+				r.RemoteAddr = ip.String()
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func recovererMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tw := &trackingResponseWriter{ResponseWriter: w}
+		defer func() {
+			if rec := recover(); rec != nil {
+				if !tw.wroteHeader {
+					writeError(tw, http.StatusInternalServerError, "internal server error")
+				}
+			}
+		}()
+		next.ServeHTTP(tw, r)
+	})
 }
 
 func writeServiceError(w http.ResponseWriter, err error) {

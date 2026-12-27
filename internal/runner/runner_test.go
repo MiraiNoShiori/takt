@@ -24,6 +24,7 @@ type fakeRunnerStore struct {
 	mu        sync.Mutex
 	jobs      map[uuid.UUID]model.Job
 	pending   []model.JobRun
+	created   []model.JobRun
 	completed map[uuid.UUID]model.RunStatus
 	history   []model.JobRun
 	logs      []model.RunLog
@@ -38,18 +39,20 @@ func (f *fakeRunnerStore) ClaimPendingRuns(_ context.Context, workerID string, n
 	if len(f.pending) == 0 || limit <= 0 {
 		return nil, nil
 	}
-	n := limit
-	if n > len(f.pending) {
-		n = len(f.pending)
-	}
-	claimed := append([]model.JobRun(nil), f.pending[:n]...)
-	f.pending = f.pending[n:]
+	var claimed []model.JobRun
+	var remaining []model.JobRun
 	until := now.Add(lease)
-	for i := range claimed {
-		claimed[i].Status = model.RunRunning
-		claimed[i].WorkerID = workerID
-		claimed[i].LeaseUntil = &until
+	for _, r := range f.pending {
+		if len(claimed) < limit && !r.ScheduledAt.After(now) {
+			r.Status = model.RunRunning
+			r.WorkerID = workerID
+			r.LeaseUntil = &until
+			claimed = append(claimed, r)
+			continue
+		}
+		remaining = append(remaining, r)
 	}
+	f.pending = remaining
 	return claimed, nil
 }
 
@@ -124,6 +127,7 @@ func (f *fakeRunnerStore) CreateRun(_ context.Context, run model.JobRun) (model.
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.pending = append(f.pending, run)
+	f.created = append(f.created, run)
 	return run, true, nil
 }
 
@@ -132,6 +136,21 @@ func (f *fakeRunnerStore) AppendRunLog(_ context.Context, entry model.RunLog) er
 	defer f.mu.Unlock()
 	f.logs = append(f.logs, entry)
 	return nil
+}
+
+func (f *fakeRunnerStore) ListDownstreamJobs(_ context.Context, upstreamJobID uuid.UUID) ([]model.Job, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []model.Job
+	for _, j := range f.jobs {
+		for _, dep := range j.DependsOn {
+			if dep == upstreamJobID {
+				out = append(out, j)
+				break
+			}
+		}
+	}
+	return out, nil
 }
 
 func TestRunner_BoundedConcurrencyAndGracefulDrain(t *testing.T) {
@@ -372,5 +391,165 @@ func TestRunner_SecretRedactionAndAlertRecovery(t *testing.T) {
 	}
 	if len(store.events) != 3 || store.events[1].Status != model.AlertStatusSuppressed || store.events[2].EventType != model.AlertEventRecovered {
 		t.Fatalf("unexpected alert events sequence: %+v", store.events)
+	}
+}
+
+func TestRunner_DAGDownstreamAndNoTriggerOnRetry(t *testing.T) {
+	var failParent atomic.Bool
+	failParent.Store(true)
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/parent" && failParent.Load() {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer target.Close()
+
+	parentID := uuid.New()
+	childSuccID := uuid.New()
+	childFailID := uuid.New()
+	childAlwaysID := uuid.New()
+
+	parentSpec, _ := json.Marshal(model.HTTPProbeSpec{URL: target.URL + "/parent", ExpectedStatus: 200})
+	childSpec, _ := json.Marshal(model.HTTPProbeSpec{URL: target.URL + "/child", ExpectedStatus: 200})
+
+	store := &fakeRunnerStore{
+		jobs: map[uuid.UUID]model.Job{
+			parentID: {
+				ID:             parentID,
+				Name:           "parent",
+				Kind:           model.JobKindHTTPProbe,
+				TimeoutSeconds: 5,
+				MaxRetries:     1,
+				Spec:           parentSpec,
+				Enabled:        true,
+			},
+			childSuccID: {
+				ID:               childSuccID,
+				Name:             "child-success",
+				Kind:             model.JobKindHTTPProbe,
+				TimeoutSeconds:   5,
+				Spec:             childSpec,
+				Enabled:          true,
+				DependsOn:        []uuid.UUID{parentID},
+				TriggerCondition: model.TriggerConditionOnSuccess,
+			},
+			childFailID: {
+				ID:               childFailID,
+				Name:             "child-failure",
+				Kind:             model.JobKindHTTPProbe,
+				TimeoutSeconds:   5,
+				Spec:             childSpec,
+				Enabled:          true,
+				DependsOn:        []uuid.UUID{parentID},
+				TriggerCondition: model.TriggerConditionOnFailure,
+			},
+			childAlwaysID: {
+				ID:               childAlwaysID,
+				Name:             "child-always",
+				Kind:             model.JobKindHTTPProbe,
+				TimeoutSeconds:   5,
+				Spec:             childSpec,
+				Enabled:          true,
+				DependsOn:        []uuid.UUID{parentID},
+				TriggerCondition: model.TriggerConditionAlways,
+			},
+		},
+		completed: make(map[uuid.UUID]model.RunStatus),
+	}
+
+	var onPendingCalls atomic.Int32
+	broker := logbus.NewMemoryBroker(32, 32)
+	disp := executor.NewDispatcher(false, true, 4096)
+	r := New(store, disp, broker, Options{
+		WorkerID:           "dag-worker",
+		Concurrency:        2,
+		PollInterval:       20 * time.Millisecond,
+		LeaseDuration:      5 * time.Second,
+		LeaseRenewInterval: time.Second,
+		ShutdownGrace:      2 * time.Second,
+		OnPendingEnqueue: func() {
+			onPendingCalls.Add(1)
+		},
+	})
+
+	run1 := model.JobRun{
+		ID:          uuid.New(),
+		JobID:       parentID,
+		TriggerType: model.TriggerManual,
+		ScheduledAt: time.Now().UTC(),
+		Status:      model.RunPending,
+		Attempt:     1,
+	}
+	store.pending = append(store.pending, run1)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		r.Run(ctx)
+		close(done)
+	}()
+
+	// Wait for attempt 1 to complete (failed -> schedules retry attempt 2; must NOT trigger downstream yet!).
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		store.mu.Lock()
+		_, done1 := store.completed[run1.ID]
+		pendingLen := len(store.pending)
+		store.mu.Unlock()
+		if done1 && pendingLen == 1 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	store.mu.Lock()
+	if len(store.pending) != 1 || store.pending[0].JobID != parentID || store.pending[0].Attempt != 2 {
+		store.mu.Unlock()
+		t.Fatalf("expected only retry attempt 2 pending after attempt 1 failure, got %+v", store.pending)
+	}
+	// Execute attempt 2 immediately and let it fail so retries are exhausted.
+	run2ID := store.pending[0].ID
+	store.pending[0].ScheduledAt = time.Now().UTC().Add(-time.Millisecond)
+	store.mu.Unlock()
+	r.Notify()
+
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		store.mu.Lock()
+		_, done2 := store.completed[run2ID]
+		createdLen := len(store.created)
+		store.mu.Unlock()
+		if done2 && createdLen >= 3 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	cancel()
+	<-done
+
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	if onPendingCalls.Load() < 1 {
+		t.Fatalf("expected OnPendingEnqueue callback to fire on DAG trigger")
+	}
+	triggered := make(map[uuid.UUID]model.JobRun)
+	for _, p := range store.created {
+		if p.JobID != parentID {
+			triggered[p.JobID] = p
+		}
+	}
+	if _, ok := triggered[childSuccID]; ok {
+		t.Fatalf("on_success child must not trigger on parent failure")
+	}
+	for _, expectedID := range []uuid.UUID{childFailID, childAlwaysID} {
+		cr, ok := triggered[expectedID]
+		if !ok {
+			t.Fatalf("expected downstream job %s to be enqueued", expectedID)
+		}
+		if cr.TriggerType != model.TriggerDAG || cr.ParentRunID == nil || *cr.ParentRunID != run2ID {
+			t.Fatalf("unexpected DAG child metadata: %+v (want parent_run_id=%s)", cr, run2ID)
+		}
 	}
 }

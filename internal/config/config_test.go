@@ -45,3 +45,22 @@ func TestLoadInvalidLeaseRenewInterval(t *testing.T) {
 		t.Fatal("expected error when TAKT_LEASE_RENEW_INTERVAL >= TAKT_LEASE_DURATION")
 	}
 }
+
+func TestLoadAgentListenAddrAliasAndLocalDSN(t *testing.T) {
+	t.Setenv("TAKT_AGENT_LISTEN_ADDR", ":9191")
+	t.Setenv("TAKT_DATABASE_URL", "local://./data/takt.wal")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load() unexpected error: %v", err)
+	}
+	if cfg.GRPCAddr != ":9191" {
+		t.Fatalf("expected GRPCAddr=:9191 from TAKT_AGENT_LISTEN_ADDR, got %q", cfg.GRPCAddr)
+	}
+	if !IsLocalDatabaseURL(cfg.DatabaseURL) {
+		t.Fatalf("expected IsLocalDatabaseURL true for %q", cfg.DatabaseURL)
+	}
+	if IsLocalDatabaseURL("postgres://user:pass@localhost/takt") {
+		t.Fatal("expected IsLocalDatabaseURL false for postgres DSN")
+	}
+}

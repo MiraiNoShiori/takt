@@ -1,5 +1,11 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { api } from '../api'
+import {
+  formatTriggerCondition,
+  getAvailableUpstreamJobs,
+  normalizeDependsOn,
+  wouldCreateCycle,
+} from '../lib/dag.ts'
 import type {
   AgentNode,
   AlertChannel,
@@ -10,10 +16,12 @@ import type {
   OverlapPolicy,
   SecretItem,
   ShellSpec,
+  TriggerCondition,
 } from '../types'
 
 interface Props {
   initialJob: Job | null
+  jobs: Job[]
   shellEnabled: boolean
   channels: AlertChannel[]
   secrets: SecretItem[]
@@ -32,8 +40,11 @@ const CRON_PRESETS = [
 
 const COMMON_TIMEZONES = ['UTC', 'Asia/Shanghai', 'America/New_York', 'Europe/London', 'Asia/Tokyo']
 
+const TRIGGER_CONDITIONS: TriggerCondition[] = ['on_success', 'on_failure', 'always']
+
 export function JobModal({
   initialJob,
+  jobs,
   shellEnabled,
   channels,
   secrets,
@@ -67,6 +78,12 @@ export function JobModal({
     Object.keys(initLabels).length > 0 ? 'remote' : 'local',
   )
   const [targetLabelsText, setTargetLabelsText] = useState(initLabelStr)
+  const [dependsOn, setDependsOn] = useState<string[]>(() =>
+    normalizeDependsOn(initialJob?.depends_on ?? [], initialJob?.id),
+  )
+  const [triggerCondition, setTriggerCondition] = useState<TriggerCondition>(
+    initialJob?.trigger_condition ?? 'on_success',
+  )
 
   // HTTP probe fields
   const [url, setUrl] = useState(initHTTP?.url ?? 'https://example.com/health')
@@ -91,6 +108,11 @@ export function JobModal({
   const [error, setError] = useState<string | null>(null)
   const [copiedSecret, setCopiedSecret] = useState<string | null>(null)
 
+  const upstreamCandidates = useMemo(
+    () => getAvailableUpstreamJobs(jobs, initialJob?.id),
+    [jobs, initialJob?.id],
+  )
+
   useEffect(() => {
     const timer = window.setTimeout(async () => {
       const expr = schedule.trim()
@@ -113,6 +135,12 @@ export function JobModal({
 
   const toggleChannel = (id: string) => {
     setAlertChannelIDs((prev) =>
+      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id],
+    )
+  }
+
+  const toggleDependency = (id: string) => {
+    setDependsOn((prev) =>
       prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id],
     )
   }
@@ -166,7 +194,7 @@ export function JobModal({
       }
     }
 
-    let targetLabels: Record<string, string> = {}
+    const targetLabels: Record<string, string> = {}
     if (targetMode === 'remote') {
       const pairs = targetLabelsText
         .split(',')
@@ -199,6 +227,8 @@ export function JobModal({
       alert_channel_ids: alertChannelIDs,
       alert_on_recovery: alertOnRecovery,
       target_labels: targetLabels,
+      depends_on: normalizeDependsOn(dependsOn, initialJob?.id),
+      trigger_condition: triggerCondition,
     }
 
     setSaving(true)
@@ -406,6 +436,61 @@ export function JobModal({
                       <li key={t}>{new Date(t).toLocaleString()}</li>
                     ))}
                   </ol>
+                )}
+              </div>
+            </div>
+          </div>
+
+          <div className="dag-section">
+            <div className="field-grid">
+              <div className="field full">
+                <label htmlFor="job-trigger-condition">DAG downstream trigger condition</label>
+                <select
+                  id="job-trigger-condition"
+                  value={triggerCondition}
+                  onChange={(e) => setTriggerCondition(e.target.value as TriggerCondition)}
+                >
+                  {TRIGGER_CONDITIONS.map((cond) => (
+                    <option key={cond} value={cond}>
+                      {cond} — {formatTriggerCondition(cond)}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="field full">
+                <label>Upstream dependencies ({dependsOn.length} selected)</label>
+                {upstreamCandidates.length === 0 ? (
+                  <span className="field-hint">
+                    Create another job first to chain downstream DAG triggers.
+                  </span>
+                ) : (
+                  <div className="checkbox-list dag-picker" role="group" aria-label="Upstream jobs">
+                    {upstreamCandidates.map((candidate) => {
+                      const cyclic = wouldCreateCycle(jobs, initialJob?.id, candidate.id)
+                      return (
+                        <label
+                          key={candidate.id}
+                          className={`checkbox-row ${cyclic ? 'muted-row' : ''}`}
+                        >
+                          <input
+                            type="checkbox"
+                            disabled={cyclic}
+                            checked={dependsOn.includes(candidate.id)}
+                            onChange={() => toggleDependency(candidate.id)}
+                          />
+                          <span>
+                            {candidate.name}{' '}
+                            <span className="mono row-secondary">
+                              ({candidate.kind} · {candidate.schedule}
+                              {!candidate.enabled ? ' · paused' : ''}
+                              {cyclic ? ' · cycle blocked' : ''})
+                            </span>
+                          </span>
+                        </label>
+                      )
+                    })}
+                  </div>
                 )}
               </div>
             </div>

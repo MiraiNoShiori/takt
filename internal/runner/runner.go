@@ -46,6 +46,7 @@ type Runner struct {
 	crypto             *security.CryptoBox
 	notifier           *notify.Dispatcher
 	metrics            *telemetry.Metrics
+	onPendingEnqueue   func()
 	workerID           string
 	concurrency        int
 	pollInterval       time.Duration
@@ -74,6 +75,7 @@ type Options struct {
 	CryptoBox          *security.CryptoBox
 	Notifier           *notify.Dispatcher
 	Metrics            *telemetry.Metrics
+	OnPendingEnqueue   func()
 }
 
 func New(store Store, dispatcher *executor.Dispatcher, broker logbus.Broker, opts Options) *Runner {
@@ -106,6 +108,7 @@ func New(store Store, dispatcher *executor.Dispatcher, broker logbus.Broker, opt
 		crypto:             opts.CryptoBox,
 		notifier:           opts.Notifier,
 		metrics:            opts.Metrics,
+		onPendingEnqueue:   opts.OnPendingEnqueue,
 		workerID:           opts.WorkerID,
 		concurrency:        opts.Concurrency,
 		pollInterval:       opts.PollInterval,
@@ -286,6 +289,17 @@ func (r *Runner) executeRun(baseCtx context.Context, run model.JobRun) {
 	}
 
 	r.maybeDispatchAlerts(job, run, result, finishedAt, emit)
+
+	terminalRun := run
+	terminalRun.Status = result.Status
+	terminalRun.FinishedAt = &finishedAt
+	wakeFn := r.onPendingEnqueue
+	if wakeFn == nil {
+		wakeFn = r.Notify
+	}
+	if n := TriggerDownstream(context.Background(), r.store, terminalRun, r.logger, wakeFn); n > 0 {
+		emit(model.LogSystem, fmt.Sprintf("triggered %d downstream DAG run(s)", n))
+	}
 }
 
 func (r *Runner) resolveSecrets(ctx context.Context, job model.Job) (model.Job, []string, error) {

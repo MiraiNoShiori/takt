@@ -67,6 +67,11 @@ export function RunsView({
     return filteredRuns[0] ?? null
   }, [filteredRuns, selectedRunID])
 
+  const parentRunExists = useMemo(() => {
+    if (!activeRun?.parent_run_id) return false
+    return runs.some((r) => r.id === activeRun.parent_run_id)
+  }, [runs, activeRun?.parent_run_id])
+
   useEffect(() => {
     if (!activeRun) {
       setLogs([])
@@ -195,8 +200,19 @@ export function RunsView({
                     <span className={`status-cell status-${run.status}`}>{run.status}</span>
                   </div>
                   <div className="run-item-meta">
-                    <span className="mono">
-                      #{run.attempt} {run.trigger_type} {formatDuration(run)}
+                    <span className="run-badges mono">
+                      <span>#{run.attempt}</span>
+                      {run.trigger_type === 'dag' ? (
+                        <span className="dag-badge">dag</span>
+                      ) : (
+                        <span>{run.trigger_type}</span>
+                      )}
+                      {run.parent_run_id && (
+                        <span className="lineage-badge" title={`Parent run ${run.parent_run_id}`}>
+                          parent:{run.parent_run_id.slice(0, 8)}
+                        </span>
+                      )}
+                      <span>{formatDuration(run)}</span>
                     </span>
                     <span className="tabular">{new Date(run.created_at).toLocaleTimeString()}</span>
                   </div>
@@ -219,11 +235,28 @@ export function RunsView({
               </div>
               <div className="terminal-sub mono">
                 {activeRun
-                  ? `status=${activeRun.status} exit=${activeRun.exit_code ?? '-'} stream=${streamState}`
+                  ? `status=${activeRun.status} trigger=${activeRun.trigger_type}${
+                      activeRun.parent_run_id
+                        ? ` parent=${activeRun.parent_run_id.slice(0, 8)}`
+                        : ''
+                    } exit=${activeRun.exit_code ?? '-'} stream=${streamState}`
                   : 'No active stream'}
               </div>
             </div>
             <div className="terminal-actions">
+              {activeRun?.parent_run_id && parentRunExists && (
+                <button
+                  type="button"
+                  className="terminal-btn"
+                  onClick={() => {
+                    setJobFilter('')
+                    setStatusFilter('all')
+                    onSelectRun(activeRun.parent_run_id!)
+                  }}
+                >
+                  Parent run
+                </button>
+              )}
               {activeRun && (activeRun.status === 'running' || activeRun.status === 'pending') && (
                 <button
                   type="button"
